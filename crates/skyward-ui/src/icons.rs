@@ -65,6 +65,12 @@ pub enum Icon {
     Battery,
     /// Two phones, the one behind showing round the one in front.
     Systems,
+    /// A motor tapping: a phone between two pairs of tremors.
+    Vibrate,
+    /// A crescent moon, for the dark theme.
+    Moon,
+    /// A sun, for the light theme.
+    Sun,
 }
 
 /// The stock icons' box: every outline here is laid out in it.
@@ -105,6 +111,26 @@ const TILE: &[Part] = &[add(Shape::Fill(
      C25.327,1.53 26.47,2.673 27.186,4.079C28,5.677 28,7.768 28,11.952V16.048C28,20.232 28,22.323 27.186,23.921C26.47,25.327 25.327,26.47 23.921,27.186\
      C22.323,28 20.232,28 16.048,28H11.952C7.768,28 5.677,28 4.079,27.186C2.673,26.47 1.53,25.327 0.814,23.921C0,22.323 0,20.232 0,16.048V11.952Z",
 ))];
+
+/// 触摸振动的图标：一部手机，两侧各两道震动纹。
+const VIBRATE: &[Part] = &[add(Shape::Fill(
+    "M5.8,9.5H7.1V18.5H5.8ZM9.3,6.5H10.6V21.5H9.3ZM20.9,9.5H22.2V18.5H20.9ZM17.4,6.5H18.7V21.5H17.4Z\
+     M11.6,5.4H16.4C17.06,5.4 17.6,5.94 17.6,6.6V21.4C17.6,22.06 17.06,22.6 16.4,22.6H11.6C10.94,22.6 10.4,22.06 10.4,21.4V6.6C10.4,5.94 10.94,5.4 11.6,5.4Z",
+))];
+
+/// 深色模式的图标：一弯月牙，外面大圆弧包住里面小圆弧。
+const MOON: &[Part] = &[add(Shape::Fill(
+    "M18.4,3.4A11,11 0 1 0 24.6,18.8A9.4,9.4 0 0 1 18.4,3.4Z",
+))];
+
+/// 浅色模式的图标：太阳，中心一个圆盘，外面八道接得上的光芒。
+const SUN: &[Part] = &[
+    add(Shape::Fill("M14,9A5,5 0 1 1 14,19A5,5 0 0 1 14,9Z")),
+    add(Shape::Line(
+        "M14,3V6M14,22V25M3,14H6M22,14H25M6.2,6.2L8.4,8.4M19.6,19.6L21.8,21.8M21.8,6.2L19.6,8.4M8.4,19.6L6.2,21.8",
+        2.0,
+    )),
+];
 
 const WLAN: &[Part] = &[add(Shape::Fill(
     "M11.305,19.161C11.117,18.97 11.023,18.874 10.981,18.739C10.948,18.635 10.949,18.477 10.983,18.374C11.028,18.239 11.104,18.164 11.256,18.014\
@@ -371,6 +397,9 @@ fn outline(icon: Icon) -> (&'static [Part], f32) {
         Icon::Wlan => (WLAN, 1.0),
         Icon::Battery => (BATTERY, 1.0),
         Icon::Systems => (SYSTEMS, 1.0),
+        Icon::Vibrate => (VIBRATE, 1.0),
+        Icon::Moon => (MOON, 1.0),
+        Icon::Sun => (SUN, 1.0),
     }
 }
 

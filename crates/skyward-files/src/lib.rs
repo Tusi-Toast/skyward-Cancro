@@ -252,7 +252,10 @@ fn keeps(into: &Path) -> Result<Keeps> {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("look at the filesystem of {}", into.display()));
     }
     let foreign = [libc::MSDOS_SUPER_MAGIC as u64, EXFAT_SUPER_MAGIC, libc::FUSE_SUPER_MAGIC as u64, SDCARDFS_SUPER_MAGIC];
-    let native = !foreign.contains(&st.f_type);
+    // `f_type` is 32 bits wide on a 32-bit phone and 64 on a 64-bit one; every
+    // magic above fits in 32 bits, so widening it loses nothing.
+    let kind = st.f_type as u64;
+    let native = !foreign.contains(&kind);
     Ok(Keeps { owner: native, mode: native, xattrs: native })
 }
 

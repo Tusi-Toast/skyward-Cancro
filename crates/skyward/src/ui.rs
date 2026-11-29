@@ -42,14 +42,15 @@ use skyward_ui::app::{
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
-use skyward_ui::surface::kms::KmsSurface;
-use skyward_ui::{Canvas, Fonts, Lang, Surface};
+use skyward_ui::surface::Panel;
+use skyward_ui::{Canvas, Fonts, Lang};
 use skyward_vab::{Merge, Standing};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,9 +82,12 @@ const STORAGE_LOGS: &str = "Skyward/logs";
 const SCREENSHOTS: &str = "DCIM/Screenshots";
 const HELD_SCREENSHOTS: &str = "/skyward/run/screenshots";
 
-/// The panel backlight under /sys/class/backlight.
+/// The panel's backlight, wherever this kernel keeps it.
 struct Backlight {
-    path: PathBuf,
+    /// The file the level is written to; `None` where the phone offers no
+    /// such file, in which case the panel keeps the light the bootloader
+    /// gave it.
+    path: Option<PathBuf>,
     /// The raw level at the top of the slider: the panel's normal maximum.
     top: u32,
     /// The raw level last written; at first the one the bootloader left.
@@ -92,18 +96,12 @@ struct Backlight {
 
 impl Backlight {
     fn open() -> Result<Self> {
-        let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
-            .context("read /sys/class/backlight")?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
-        dirs.sort();
-        // Qualcomm panels expose panel0-backlight; take it when present.
-        let dir = dirs
-            .iter()
-            .find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight"))
-            .or(dirs.first())
-            .ok_or_else(|| anyhow!("no backlight device"))?
-            .clone();
+        let Some(dir) = panel_light() else {
+            // Not a reason to stop: the screen is already lit by then, and
+            // everything but dimming it works.
+            eprintln!("no backlight device; the panel keeps the light the bootloader gave it");
+            return Ok(Backlight { path: None, top: 255, level: 255 });
+        };
         let read = |name: &str| -> Result<u32> {
             fs::read_to_string(dir.join(name))
                 .with_context(|| format!("read {}/{name}", dir.display()))?
@@ -111,9 +109,19 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let full = read("max_brightness")?;
+        // The normal maximum is a refinement of Xiaomi's later panels: where
+        // the display driver gives it, the slider tops out there. A kernel
+        // that does not (any before msm_drm) is lit across its whole range.
+        let top = match normal_max(full) {
+            Ok(top) => top,
+            Err(e) => {
+                eprintln!("panel light tops out at its whole range: {e:#}");
+                full
+            }
+        };
         let level = read("brightness")?;
-        Ok(Backlight { path: dir.join("brightness"), top, level })
+        Ok(Backlight { path: Some(dir.join("brightness")), top, level })
     }
 
     /// Light the panel at `level` of its normal maximum, or turn it off
@@ -121,12 +129,51 @@ impl Backlight {
     fn show(&mut self, level: Option<f32>) -> Result<()> {
         let raw = level.map_or(0, |v| ((v.clamp(0.0, 1.0) * self.top as f32).round() as u32).max(1));
         if raw != self.level {
-            fs::write(&self.path, raw.to_string()).with_context(|| format!("write {}", self.path.display()))?;
+            if let Some(path) = &self.path {
+                fs::write(path, raw.to_string()).with_context(|| format!("write {}", path.display()))?;
+            }
             eprintln!("backlight {raw}");
             self.level = raw;
         }
         Ok(())
     }
+}
+
+/// The folder holding the panel light's `brightness` and `max_brightness`.
+///
+/// A kernel with DRM puts it under `/sys/class/backlight`, where Qualcomm's
+/// panels show up as `panel0-backlight`. The Qualcomm kernels before DRM have
+/// no such class at all and register the panel's light among the LEDs as
+/// `lcd-backlight`, so that is looked through as well.
+fn panel_light() -> Option<PathBuf> {
+    fn dirs_of(dir: &str) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = match fs::read_dir(dir) {
+            Ok(entries) => entries.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+            Err(_) => Vec::new(),
+        };
+        paths.sort();
+        paths
+    }
+    fn lit_by(dir: &Path) -> bool {
+        dir.join("brightness").exists() && dir.join("max_brightness").exists()
+    }
+    let named = |paths: &[PathBuf], name: &str| -> Option<PathBuf> {
+        paths.iter().find(|d| d.file_name().is_some_and(|n| n == name)).filter(|d| lit_by(d)).cloned()
+    };
+
+    let class = dirs_of("/sys/class/backlight");
+    if let Some(dir) = named(&class, "panel0-backlight") {
+        return Some(dir);
+    }
+    if let Some(dir) = class.into_iter().find(|d| lit_by(d)) {
+        return Some(dir);
+    }
+    let leds = dirs_of("/sys/class/leds");
+    if let Some(dir) = named(&leds, "lcd-backlight").or_else(|| named(&leds, "wled")) {
+        return Some(dir);
+    }
+    leds.into_iter()
+        .find(|d| d.file_name().is_some_and(|n| n.to_string_lossy().contains("backlight")) && lit_by(d))
 }
 
 /// How a panel's node in the device tree may give its normal maximum: the
@@ -222,19 +269,73 @@ impl Transfer {
         if offer != self.offered {
             let description = skyward_ui::fmt::storage_name(lang).into();
             let storage = offer.then(|| skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description });
+            self.service.offer_soon(storage)?;
+            self.offered = offer;
+        }
+        Ok(())
+    }
+
+    /// Offer internal storage, or take it back, and wait until nothing the
+    /// computer had under way in it goes on: what wiping and installing
+    /// need before they touch the data partition.
+    fn offer_now(&mut self, offer: bool, lang: Lang) -> Result<()> {
+        if offer != self.offered {
+            let description = skyward_ui::fmt::storage_name(lang).into();
+            let storage = offer.then(|| skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description });
             self.service.offer(storage)?;
             self.offered = offer;
         }
         Ok(())
     }
 
-    /// Stop serving: a port at rest goes back to adb alone first.
+    /// Stop serving: give the function back before the port goes back to
+    /// adb, so that adbd can claim the kernel's one FunctionFS instance.
     fn stop(self, rests: bool) -> Result<()> {
         skyward_sys::usb::set_mtp(false);
-        let switched = if rests { skyward_sys::usb::switch("adb", USB_TIMEOUT) } else { Ok(()) };
         let stopped = self.service.stop();
+        let switched = if rests { skyward_sys::usb::switch("adb", USB_TIMEOUT) } else { Ok(()) };
         switched.and(stopped)
     }
+}
+
+/// Ask init for `config` when the port does not stand there already, since
+/// init runs a handler when the property changes and asking for what it
+/// already is does nothing.
+fn hand_port(config: &str, timeout: Duration) -> Result<()> {
+    if skyward_sys::prop("sys.usb.config").as_deref() == Some(config) {
+        skyward_sys::usb::switch(config, timeout)
+    } else {
+        skyward_sys::usb::set(config, timeout)
+    }
+}
+
+/// What a hand-off of the port, run off the pages' thread, came to.
+enum PortEnd {
+    /// File transfer has the port.
+    Took,
+    /// Neither way of handing it over worked, and why.
+    Failed(String),
+    /// The port is back to adb; why it did not stop cleanly, if it did not.
+    Rested(Option<String>),
+}
+
+/// Partition tables that grow the system partition over cache: the cancro
+/// factory layout leaves system at 1.25 GiB, which a full system image of
+/// 1.58 GiB (LineageOS 21) cannot fit. Cache (384 MiB) sits right after
+/// system, so the new table extends system over it; userdata keeps its
+/// sectors. Written to the eMMC by [`SkywardUi::expand_system`].
+const GPT_HEAD: &[u8] = include_bytes!("../res/gpt-head.bin");
+const GPT_TAIL: &[u8] = include_bytes!("../res/gpt-tail.bin");
+/// mmcblk0 sector count: the backup GPT lives in the last 33 of them.
+const EMMC_SECTORS: u64 = 30777344;
+
+/// Stop file transfer off the pages' thread: give the function back, and
+/// put the port on adb when it is at rest.
+fn stop_transfer(transfer: Transfer, rests: bool, tx: Sender<PortEnd>) {
+    let _ = std::thread::Builder::new().name("port-rest".into()).spawn(move || {
+        let why = transfer.stop(rests).err().map(|e| format!("{e:#}"));
+        let _ = tx.send(PortEnd::Rested(why));
+    });
 }
 
 /// Take internal storage back from file transfer, if it is on, before work
@@ -242,7 +343,7 @@ impl Transfer {
 /// work can start, which the page is told otherwise.
 fn withhold(transfer: &mut Option<Transfer>, app: &mut App, now: u64) -> Result<bool> {
     let Some(t) = transfer else { return Ok(true) };
-    match t.offer(false, app.state.lang) {
+    match t.offer_now(false, app.state.lang) {
         Ok(()) => Ok(true),
         Err(e) => {
             skyward_sys::kmsg(&format!("file transfer kept internal storage: {e:#}"))?;
@@ -304,10 +405,28 @@ fn read_details(cfg: &DeviceConfig, info: &mut skyward_info::DeviceInfo, told: &
 }
 
 /// How far a computer has the USB port, as the port's controller tells.
+/// A phone's init usually names the controller in `sys.usb.controller`, but
+/// older ones (cancro's 3.4 kernel) leave that property unset even though
+/// the controller is in /sys/class/udc. Ask the property first, then look
+/// there, and treat an unreadable state as simply not connected yet: none
+/// of these is a reason to bring the recovery down.
 fn usb_link() -> Result<UsbLink> {
-    let controller = skyward_sys::prop("sys.usb.controller").context("init names no USB controller")?;
-    let path = Path::new("/sys/class/udc").join(controller).join("state");
-    let state = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let udc = Path::new("/sys/class/udc");
+    let controller = match skyward_sys::prop("sys.usb.controller") {
+        Some(name) if !name.is_empty() => name,
+        _ => match fs::read_dir(udc) {
+            Ok(mut entries) => match entries.next() {
+                Some(Ok(entry)) => entry.file_name().to_string_lossy().into_owned(),
+                _ => return Ok(UsbLink::Connecting),
+            },
+            Err(_) => return Ok(UsbLink::Connecting),
+        },
+    };
+    let path = udc.join(controller).join("state");
+    let state = match fs::read_to_string(&path) {
+        Ok(state) => state,
+        Err(_) => return Ok(UsbLink::Connecting),
+    };
     Ok(match state.trim() {
         "configured" => UsbLink::Connected,
         "not attached" => UsbLink::Unplugged,
@@ -354,6 +473,93 @@ fn in_place(place: Place, path: &str) -> PathBuf {
     } else {
         top.join(path)
     }
+}
+
+/// The APK that goes with a Magisk zip just picked: the same name in the
+/// same folder (Magisk-v31.1.zip → Magisk-v31.1.apk), or any Magisk app APK
+/// in shared storage when there is no exact match. A recovery cannot download
+/// one, so without it the flash still works — only the app is left for the
+/// user to install after the phone starts.
+fn magisk_companion(zip: &Path) -> Option<String> {
+    let same = zip.with_extension("apk");
+    if same.is_file() {
+        return same.to_str().map(str::to_string);
+    }
+    let top = Path::new(skyward_crypto::data::SDCARD);
+    std::fs::read_dir(top).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("magisk") && name.ends_with(".apk") && e.path().is_file() {
+            e.path().to_str().map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// The version a Magisk file is named after: `31.1` of `Magisk-v31.1.zip`,
+/// `30.7` of `Magisk-v30.7 (1).APK`. `(0, 0)` when the name holds none.
+fn magisk_version(path: &Path) -> (u32, u32) {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let digits = |from: usize| -> (u32, usize) {
+        let mut at = from;
+        while at < name.len() && !name.as_bytes()[at].is_ascii_digit() {
+            at += 1;
+        }
+        let start = at;
+        while at < name.len() && name.as_bytes()[at].is_ascii_digit() {
+            at += 1;
+        }
+        (name[start..at].parse().unwrap_or(0), at)
+    };
+    let (major, at) = digits(0);
+    let minor = if name[at..].starts_with('.') { digits(at + 1).0 } else { 0 };
+    (major, minor)
+}
+
+/// The Magisk package the one-click row flashes: the one carried in the
+/// ramdisk first, then the newest zip in internal storage, and the app that
+/// goes with it. A zip that has its app beside it wins over a newer one
+/// without, since both are to be installed.
+fn magisk_pair() -> (Option<PathBuf>, Option<PathBuf>) {
+    let carried = Path::new("/skyward/magisk.zip");
+    if carried.is_file() {
+        let app = Path::new("/skyward/magisk.apk");
+        return (Some(carried.to_path_buf()), app.is_file().then(|| app.to_path_buf()));
+    }
+    let top = Path::new(skyward_crypto::data::SDCARD);
+    let (mut zips, mut apps) = (Vec::new(), Vec::new());
+    for dir in [top.to_path_buf(), top.join("Download")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("magisk") {
+                continue;
+            }
+            if name.ends_with(".zip") {
+                zips.push(path);
+            } else if name.ends_with(".apk") {
+                apps.push(path);
+            }
+        }
+    }
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let paired = zips.iter().filter(|z| apps.iter().any(|a| stem(a) == stem(z))).max_by_key(|z| magisk_version(z));
+    let newest = zips.iter().max_by_key(|z| magisk_version(z));
+    let zip = paired.or(newest).cloned();
+    let app = match &zip {
+        Some(zip) => apps
+            .iter()
+            .find(|a| stem(a) == stem(zip))
+            .or_else(|| apps.iter().max_by_key(|a| magisk_version(a)))
+            .cloned(),
+        None => apps.iter().max_by_key(|a| magisk_version(a)).cloned(),
+    };
+    (zip, app)
 }
 
 /// Save the logs chosen into a folder of their own in `into`, named by when
@@ -1020,7 +1226,9 @@ fn set_slot(slot: skyward_vab::Slot) -> Result<skyward_vab::BootSlots, String> {
 /// and the booted slot's partitions come off.
 fn detach(services: Vec<Service>) -> Detach {
     Box::new(move || {
-        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+        // A phone without slots holds no second system, and nothing mapped
+        // to move off of: there is nothing to detach.
+        let Some(slot) = skyward_vab::current_slot()? else { return Ok(()) };
         let mounted = skyward_vab::mounted_partitions(slot)?;
         let busy = services::pin(&services, &mounted)?;
         skyward_vab::release_partitions(slot, &busy)
@@ -1138,7 +1346,7 @@ struct Pages<'a> {
     info: skyward_info::DeviceInfo,
     unread: Untaken,
     fonts: Fonts,
-    surface: KmsSurface,
+    surface: Panel,
     /// The frame last drawn.
     screen: Canvas,
     inputs: Inputs,
@@ -1171,6 +1379,17 @@ struct Pages<'a> {
     /// why it did not come up goes to the kernel log and on screen.
     fastboot: bool,
     port_at: Instant,
+    /// File transfer waits to be handed the port until the first page is
+    /// on the panel: taking it can take seconds on a phone whose kernel
+    /// will not hold two functions at once, and a black panel meanwhile
+    /// reads as a hang.
+    port_pending: bool,
+    /// The port's hand-off runs off the pages' thread: waiting for init to
+    /// hand the port over takes seconds, and a page that stops answering a
+    /// finger for that long reads as a hang.
+    port_tx: Sender<PortEnd>,
+    port_end: Receiver<PortEnd>,
+    port_busy: bool,
     /// File transfer runs while its switch is on, and offers internal
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
@@ -1188,6 +1407,9 @@ struct Pages<'a> {
     leave: Target,
     leave_at: Option<u64>,
     installer: Option<Installer>,
+    /// A Magisk zip being flashed: the companion APK to put into the system
+    /// once its script has patched boot successfully.
+    magisk_app: Option<String>,
     /// The install the system asked for, until the data partition it is in
     /// opens, or the user whose own files hold it unlocks them.
     pending: Option<Pending>,
@@ -1259,7 +1481,7 @@ impl<'a> Pages<'a> {
         untaken(&mut unread.battery, "the battery", battery.as_ref().err())?;
         let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        let mut surface = Panel::open()?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1305,6 +1527,11 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        // 内部存储一进 recovery 就交给电脑：TWRP 的做法，MTP 随 recovery
+        // 一起起来，电脑插上不用点任何开关就能看到手机。端口怎么配由
+        // take_transfer_port 决定——走内核自己的 f_mtp，与 adb 并存，刷机
+        // 和排查的通道一直在。起不来时开关自己关回去并说明原因。
+        app.state.file_transfer = true;
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
             "the pages speak {:?}, {}, and the locale named is {}",
@@ -1332,18 +1559,37 @@ impl<'a> Pages<'a> {
         Canvas::keep_ready(w, h, 3);
         let readings = Readings::start(cfg)?;
         let read_at = Instant::now();
-        let fastboot = first == Screen::Fastboot;
-        let port_at = Instant::now();
-        let mut transfer: Option<Transfer> = None;
-        if app.state.file_transfer {
-            match Transfer::start(cfg, &info, app.state.zone()) {
-                Ok(t) => transfer = Some(t),
+        // A phone whose data partition is a plain, unlocked filesystem needs
+        // no one to type anything: open it at once so internal storage is
+        // there before the user ever reaches the decrypt page. Phones that
+        // really encrypt their data still wait for the user to ask.
+        let plain_data = !skyward_crypto::data::keyed().unwrap_or(true);
+        let data_mounted = mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT)).unwrap_or(true);
+        let auto_decrypt = if first == Screen::Fastboot || !plain_data {
+            None
+        } else if data_mounted {
+            // An earlier run of the recovery, before this process was
+            // restarted by init, already opened the partition. Its pages
+            // start out showing data as closed, so say now that it is open.
+            app.data_waiting(None);
+            None
+        } else {
+            match Decryptor::start(decrypt::Job::Open) {
+                Ok(d) => Some(d),
                 Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                    app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{e:#}")), monotonic_ms());
+                    skyward_sys::kmsg(&format!("the data partition was not opened on its own: {e:#}"))?;
+                    None
                 }
             }
-        }
+        };
+        let fastboot = first == Screen::Fastboot;
+        let port_at = Instant::now();
+        let (port_tx, port_end) = mpsc::channel();
+        // 文件传输现在是 U 盘（大容量存储），不再需要 FunctionFS 的 MTP 服务。
+        // 之前这里还会起一个 MTP 线程：它卡在「等端口就绪」的循环里，不处理
+        // 「把内部存储交出来」的请求，于是每次安装前都要白等 10 秒超时。
+        let mut transfer: Option<Transfer> = None;
+        skyward_sys::kmsg(&format!("file transfer switch says {}", app.state.file_transfer))?;
         if fastboot {
             if let Err(e) = skyward_sys::usb::switch("fastboot", USB_TIMEOUT) {
                 skyward_sys::kmsg(&format!("fastbootd has not taken the port: {e:#}"))?;
@@ -1420,6 +1666,10 @@ impl<'a> Pages<'a> {
             rested_at: None,
             fastboot,
             port_at,
+            port_pending: !fastboot,
+            port_tx,
+            port_end,
+            port_busy: false,
             transfer,
             sideloading: false,
             misc: bcb::misc(),
@@ -1428,12 +1678,13 @@ impl<'a> Pages<'a> {
             leave_at: None,
             request,
             installer: None,
+            magisk_app: None,
             pending: None,
             rescue_leaves: None,
             eraser: None,
             erase_leaves: false,
             rescue_erasing: false,
-            decryptor: None,
+            decryptor: auto_decrypt,
             closed: Vec::new(),
             part_worker: None,
             worker: None,
@@ -1544,16 +1795,10 @@ impl<'a> Pages<'a> {
         if let (Some(worker), false, false) = (self.systems_worker.as_mut(), self.switch_asked, self.fastboot) {
             worker.send(systems::Task::Resume);
         }
-        // The port came up with adb alone; at rest it offers file transfer
-        // beside it.
-        if self.transfer.is_some()
-            && !self.fastboot
-            && !self.sideloading
-            && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-        {
-            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-            self.app.report(&format!("{e:#}"), monotonic_ms());
-        }
+        // The port came up with adb alone; file transfer takes it from here,
+        // but only once the first page is on the panel (port_pending), since
+        // the switch can hold the loop for seconds on a kernel that will not
+        // hold two functions at once.
         if let Some(slot) = self.info.slot {
             let standing = skyward_vab::standing(slot)?;
             if matches!(standing, Standing::Merging(_)) && skyward_vab::snapshots_mapped(slot)? {
@@ -1597,6 +1842,7 @@ impl<'a> Pages<'a> {
             }
         }
         self.tick(now)?;
+        self.settle_port(now)?;
         self.take_readings(now)?;
         // In fastboot the page follows fastbootd and the cable each second.
         if self.fastboot && self.port_at.elapsed().as_secs() >= 1 {
@@ -1605,6 +1851,14 @@ impl<'a> Pages<'a> {
             self.port_at = Instant::now();
         }
         let (lit, shown) = self.show(now)?;
+        // The page is up before the port leaves adb, so the wait for it is
+        // spent looking at the pages rather than at a black panel.
+        if self.port_pending {
+            // 文件传输是内核 f_mtp 的 MTP：服务与端口的交接都在后台（页面
+            // 线程不等），首帧上了就开始，电脑插上即见手机。
+            self.port_pending = false;
+            self.take_transfer_port(now);
+        }
         self.wait(sleeper, uevents, now, lit, shown)?;
         let now = monotonic_ms();
         for slept in sleeper.slept() {
@@ -1725,7 +1979,18 @@ impl<'a> Pages<'a> {
             if self.app.take_dirty() || !self.surface.is_on() {
                 let t0 = Instant::now();
                 self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
+                let drawn = t0.elapsed();
+                let t1 = Instant::now();
                 self.surface.present(&self.screen)?;
+                if self.app.screen() == skyward_ui::app::Screen::Nyan {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "彩虹猫一帧: now={} 第 {} 帧, 画 {} ms, 上屏 {} ms",
+                        now,
+                        self.app.state.nyan_frame,
+                        drawn.as_millis(),
+                        t1.elapsed().as_millis()
+                    ));
+                }
                 eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
@@ -1928,6 +2193,22 @@ impl Pages<'_> {
             if finished {
                 self.installer = None;
                 self.sideloading = false;
+                // A Magisk zip was flashed: once its boot patch succeeded,
+                // put its companion app into the system too. The app's result
+                // becomes the page's ending, so the user sees one complete
+                // install rather than the flash and the app as two jobs.
+                if let Some(apk) = self.magisk_app.take()
+                    && installed
+                    && Path::new(&apk).is_file()
+                {
+                    match skyward_install::app::install(Path::new(&apk), skyward_crypto::data::SDCARD) {
+                        Ok((name, downloaded)) => self.app.install(
+                            skyward_install::Event::Finished(skyward_install::Outcome::AppInstalled { name, downloaded }),
+                            now,
+                        ),
+                        Err(why) => skyward_sys::kmsg(&format!("Magisk boot patched, but the app in {apk} failed: {why:#}"))?,
+                    }
+                }
                 // A sideload or an update the system asked for is done
                 // with however it went, and so is rescue, once its page
                 // is left or the computer asks the phone to leave. A
@@ -2450,13 +2731,15 @@ impl Pages<'_> {
             None => Ok(()),
         };
         if let Err(e) = kept {
-            // An ended service's own error says more than its ending does.
-            let why = match self.transfer.take().expect("only file transfer that runs fails").stop(!self.fastboot && !self.sideloading) {
-                Err(cause) => cause,
-                Ok(()) => e,
-            };
-            skyward_sys::kmsg(&format!("file transfer stops: {why:#}"))?;
-            self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")), now);
+            // 收尾（停线程 + 把端口还给 adb）也要好几秒，同样不在页面线程
+            // 上等；页面先把开关关回去并说明原因。
+            skyward_sys::usb::set_mtp(false);
+            if let Some(t) = self.transfer.take() {
+                self.port_busy = true;
+                stop_transfer(t, !self.fastboot && !self.sideloading, self.port_tx.clone());
+            }
+            skyward_sys::kmsg(&format!("file transfer stops: {e:#}"))?;
+            self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{e:#}")), now);
         }
         Ok(())
     }
@@ -2555,6 +2838,68 @@ impl Pages<'_> {
                     self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs.to_vec()), install_options(&self.app))?);
                 }
             }
+            Effect::InstallModule(path) => {
+                if self.may_install(now)? {
+                    self.one_click(
+                        skyward_install::module::install(Path::new(&path)),
+                        |name| skyward_install::Outcome::ModuleInstalled { name },
+                        now,
+                    );
+                }
+            }
+            Effect::InstallApp(path) => {
+                if self.may_install(now)? {
+                    self.one_click(
+                        skyward_install::app::install(Path::new(&path), skyward_crypto::data::SDCARD),
+                        |(name, downloaded)| skyward_install::Outcome::AppInstalled { name, downloaded },
+                        now,
+                    );
+                }
+            }
+            Effect::InstallMagisk(path) => {
+                if self.may_install(now)? {
+                    let apk = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+                    if apk {
+                        // An APK picked on its own: put it in the system.
+                        self.one_click(
+                            skyward_install::app::install(Path::new(&path), skyward_crypto::data::SDCARD),
+                            |(name, downloaded)| skyward_install::Outcome::AppInstalled { name, downloaded },
+                            now,
+                        );
+                    } else {
+                        // A Magisk zip — the one picked, or else the one
+                        // found in internal storage — is flashed normally
+                        // (its script patches boot), and its app goes into
+                        // the system once the flash succeeds.
+                        let (zip, app) = if path.is_empty() {
+                            magisk_pair()
+                        } else {
+                            let full = in_place(Place::Storage, &path);
+                            let app = magisk_companion(&full).map(PathBuf::from);
+                            (Some(full), app)
+                        };
+                        let Some(zip) = zip else {
+                            // No package to flash: an app alone is still
+                            // worth installing; nothing at all is not.
+                            if let Some(app) = app {
+                                self.one_click(
+                                    skyward_install::app::install(Path::new(&app), skyward_crypto::data::SDCARD),
+                                    |(name, downloaded)| skyward_install::Outcome::AppInstalled { name, downloaded },
+                                    now,
+                                );
+                            } else {
+                                return Err(anyhow!("internal storage holds no Magisk package"));
+                            }
+                            return Ok(Vec::new());
+                        };
+                        if let Some(name) = zip.file_name() {
+                            self.app.name_package(name.to_string_lossy().into_owned());
+                        }
+                        self.magisk_app = app.and_then(|p| p.to_str().map(str::to_string));
+                        self.installer = Some(Installer::open(zip, detach(self.programs.to_vec()), install_options(&self.app))?);
+                    }
+                }
+            }
             Effect::Flash { partition, place, pick } => {
                 let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
                 self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(place, slot));
@@ -2617,18 +2962,26 @@ impl Pages<'_> {
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
             Effect::ReadUpdate => {
-                let slot = self.info.slot.context("only an A/B phone has an update to merge")?;
-                // A merge followed tells where it stands itself.
-                if self.merger.is_none() {
-                    self.app.set_update(skyward_vab::standing(slot)?);
+                // A single-slot phone has no other slot to merge an update
+                // into: there is nothing to read, and the page opens with
+                // no update rather than taking the UI down.
+                if let Some(slot) = self.info.slot {
+                    // A merge followed tells where it stands itself.
+                    if self.merger.is_none() {
+                        self.app.set_update(skyward_vab::standing(slot)?);
+                    }
+                    // An update in the other slot starts with that slot,
+                    // which a system's updater may not have set yet.
+                    self.app.set_boot_slots(read_slots());
                 }
-                // An update in the other slot starts with that slot,
-                // which a system's updater may not have set yet.
-                self.app.set_boot_slots(read_slots());
             }
             Effect::Merge => {
                 ensure!(self.merger.is_none(), "the update is being merged already");
-                let slot = self.info.slot.context("only an A/B phone merges an update")?;
+                let Some(slot) = self.info.slot else {
+                    // Nothing on a single-slot phone merges an update.
+                    skyward_sys::kmsg("no other slot to merge an update into")?;
+                    return Ok(Vec::new());
+                };
                 skyward_sys::kmsg("merging the update, as the update page asked")?;
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
@@ -2641,7 +2994,13 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0 })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
-            Effect::CheckUpdate => self.check_update()?,
+            // Updates go into the other slot, which a single-slot phone does
+            // not have; asking a server about one would only fail.
+            Effect::CheckUpdate => {
+                if self.info.slot.is_some() {
+                    self.check_update()?;
+                }
+            }
             Effect::Download(release) => self.download(release, now)?,
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
             Effect::CheckSkyward => {
@@ -2719,6 +3078,9 @@ impl Pages<'_> {
             }
             Effect::EnterRecovery => self.enter_recovery()?,
             Effect::FileTransfer(on) => self.file_transfer(on, now)?,
+            Effect::ExpandSystem => {
+                self.expand_system(now)?;
+            }
         }
         Ok(Vec::new())
     }
@@ -2733,7 +3095,29 @@ impl Pages<'_> {
     /// internal storage go, which the page is told otherwise.
     fn may_install(&mut self, now: u64) -> Result<bool> {
         ensure!(self.installer.is_none(), "an installer is running already");
-        withhold(&mut self.transfer, &mut self.app, now)
+        if withhold(&mut self.transfer, &mut self.app, now)? {
+            return Ok(true);
+        }
+        // 存储没要回来就别让安装页一直停在「正在读取文件」——那个状态是点
+        // 一键安装时先置上的，放弃安装的人得说一声。
+        self.app.install(
+            skyward_install::Event::Finished(skyward_install::Outcome::Failed(skyward_install::Failure::Error(
+                "the computer still holds internal storage".to_string(),
+            ))),
+            now,
+        );
+        Ok(false)
+    }
+
+    /// Run a one-click install — a Magisk module, or an app — and tell the
+    /// installing page how it went. The work is small enough to do here,
+    /// where nothing else writes meanwhile.
+    fn one_click<T, F: FnOnce(T) -> skyward_install::Outcome>(&mut self, work: anyhow::Result<T>, name: F, now: u64) {
+        let outcome = match work {
+            Ok(what) => name(what),
+            Err(why) => skyward_install::Outcome::Failed(skyward_install::Failure::Error(format!("{why:#}"))),
+        };
+        self.app.install(skyward_install::Event::Finished(outcome), now);
     }
 
     /// Erase all user data, as the page the system's request showed asks.
@@ -3008,12 +3392,17 @@ impl Pages<'_> {
     /// port goes through "none"; then the slot's partitions come up as at
     /// boot.
     fn enter_recovery(&mut self) -> Result<()> {
-        skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
+        // The port leaves fastboot through "none", which stops fastbootd;
+        // what it comes back as is decided once the pages are up.
+        if let Err(e) = skyward_sys::usb::switch("none", USB_TIMEOUT) {
+            skyward_sys::kmsg(&format!("the port did not leave fastboot: {e:#}"))?;
+        }
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         crate::prepare(self.cfg, slot)?;
         self.read_at = Instant::now();
         read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
         self.fastboot = false;
+        self.take_transfer_port(monotonic_ms());
         self.app.enter_recovery();
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
@@ -3021,34 +3410,131 @@ impl Pages<'_> {
         Ok(())
     }
 
-    /// Turn file transfer on or off. A port that something else has takes
-    /// file transfer on, or leaves it, when it comes back to rest.
-    fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
-        let rests = !self.fastboot && !self.sideloading;
-        match (on, self.transfer.take()) {
-            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
-                Ok(t) => {
-                    self.transfer = Some(t);
-                    if rests
-                        && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-                    {
-                        skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-                        self.app.report(&format!("{e:#}"), now);
-                    }
-                }
+    /// Hand the port to file transfer, if it is on and nothing else has the
+    /// port: beside adb when the kernel can hold two of the phone's own
+    /// functions at once, file transfer alone when it cannot, and back to
+    /// adb with file transfer given up when neither comes up. The order
+    /// matters: a port that keeps adb is one the phone can still be repaired
+    /// through, so it is tried first rather than fallen back to.
+    fn take_transfer_port(&mut self, _now: u64) {
+        if self.fastboot || self.sideloading || self.port_busy {
+            return;
+        }
+        // 内核的 f_mtp 不与 adb 抢 FunctionFS 实例：mtp,adb 一次交接就该成。
+        // 但等 init 做完仍要一两秒，不在页面线程上等——丢到后台，结果由
+        // settle_port 在下一轮循环里收。
+        if self.transfer.is_none() {
+            match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
+                Ok(t) => self.transfer = Some(t),
                 Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                    self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(self.app.state.lang, &format!("{e:#}")), now);
-                }
-            },
-            (false, Some(t)) => {
-                if let Err(e) = t.stop(rests) {
-                    skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {e:#}"))?;
-                    self.app.report(&skyward_ui::fmt::transfer_left_on(self.app.state.lang, &format!("{e:#}")), now);
+                    let _ = skyward_sys::kmsg(&format!("the file transfer service did not start: {e:#}"));
+                    self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(self.app.state.lang, &format!("{e:#}")), monotonic_ms());
+                    return;
                 }
             }
-            (on, t) => unreachable!("the switch turned file transfer {on} while it was {}", t.is_some()),
+        }
+        skyward_sys::usb::set_mtp(true);
+        self.port_busy = true;
+        let tx = self.port_tx.clone();
+        let _ = std::thread::Builder::new().name("port-take".into()).spawn(move || {
+            let config = skyward_sys::usb::resting();
+            match skyward_sys::usb::set(config, USB_TIMEOUT) {
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg(&format!("the port offers {config} with file transfer"));
+                    let _ = tx.send(PortEnd::Took);
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "the port did not take {config} within {} ms: {e:#}",
+                        USB_TIMEOUT.as_millis()
+                    ));
+                    let _ = tx.send(PortEnd::Failed(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    /// Take in what the port's hand-off came to, off the pages' thread.
+    fn settle_port(&mut self, now: u64) -> Result<()> {
+        loop {
+            match self.port_end.try_recv() {
+                Ok(PortEnd::Took) => self.port_busy = false,
+                Ok(PortEnd::Rested(why)) => {
+                    self.port_busy = false;
+                    if let Some(why) = why {
+                        skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {why}"))?;
+                        self.app.report(&skyward_ui::fmt::transfer_left_on(self.app.state.lang, &why), now);
+                    }
+                }
+                Ok(PortEnd::Failed(why)) => {
+                    self.port_busy = false;
+                    // 两条路都不成：留在 adb（唯一还能救回手机的路），把开关
+                    // 关回去并在页面上说明，而不是让用户等一个不会出现的盘符。
+                    skyward_sys::usb::set_mtp(false);
+                    if let Some(t) = self.transfer.take() {
+                        stop_transfer(t, false, self.port_tx.clone());
+                    }
+                    let why = if why.is_empty() { "the port will not take file transfer".to_string() } else { why };
+                    self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(self.app.state.lang, &why), now);
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    /// Turn file transfer on or off. On, the MTP service starts if it is
+    /// not going, and the port goes to mtp with adb beside it; off, the
+    /// port goes back to adb and the service goes with it.
+    fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
+        skyward_sys::kmsg(&format!("file transfer asked for {on}"))?;
+        if on {
+            skyward_sys::usb::set_mtp(true);
+            self.take_transfer_port(now);
+        } else if let Some(t) = self.transfer.take() {
+            self.port_busy = true;
+            stop_transfer(t, !self.fastboot && !self.sideloading, self.port_tx.clone());
+        } else {
+            skyward_sys::usb::set_mtp(false);
         }
         Ok(())
+    }
+
+    /// Grow the system partition over cache: writes the carried partition
+    /// table to the eMMC and restarts into recovery, where the kernel reads
+    /// the table anew. Refuses when it already grew (idempotent) and when
+    /// the battery is too low to survive a restart.
+    fn expand_system(&mut self, now: u64) -> Result<Vec<Effect>> {
+        std::fs::write("/tmp/gpt-head.bin", GPT_HEAD)?;
+        std::fs::write("/tmp/gpt-tail.bin", GPT_TAIL)?;
+        let script = format!(
+            "SIZE=$(/sbin/busybox awk '$4==\"mmcblk0p23\"{{print $3}}' /proc/partitions)\n\
+             [ \"$SIZE\" = \"1703936\" ] && {{ echo already; exit 3; }}\n\
+             CAP=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)\n\
+             [ -n \"$CAP\" ] && [ \"$CAP\" -lt 25 ] && {{ echo \"battery $CAP\"; exit 4; }}\n\
+             dd if=/tmp/gpt-head.bin of=/dev/block/mmcblk0 bs=512 conv=fsync 2>/dev/null\n\
+             dd if=/tmp/gpt-tail.bin of=/dev/block/mmcblk0 bs=512 seek={} conv=fsync 2>/dev/null\n\
+             sync\n",
+            EMMC_SECTORS - 33
+        );
+        let out = std::process::Command::new("/sbin/sh").arg("-c").arg(&script).output()?;
+        match out.status.code() {
+            Some(3) => {
+                self.app.report("扩容已生效，无需重复", now);
+                Ok(Vec::new())
+            }
+            Some(4) => {
+                self.app.report("电量不足 25%，先充电再扩容", now);
+                Ok(Vec::new())
+            }
+            Some(0) => {
+                power(Target::Recovery)?;
+                Ok(Vec::new())
+            }
+            _ => {
+                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                anyhow::bail!("扩容 system 分区失败: {why}")
+            }
+        }
     }
 }

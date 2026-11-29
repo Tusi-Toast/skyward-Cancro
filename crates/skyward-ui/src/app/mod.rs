@@ -98,7 +98,13 @@ pub enum Screen {
     /// or which is a file chosen in a place, and how it went.
     Installing,
     About,
+    /// The hidden rainbow cat, opened by tapping the owner's portrait five
+    /// times; it goes back to the About page with `<`.
+    Nyan,
     Specs,
+    /// The control centre: the phone's own quick settings, pulled down from
+    /// the status bar or opened from it with a touch.
+    Controls,
     /// How long the screen stays on with nothing touched.
     ScreenOff,
     /// Finding a feature or partition by name, typed on the screen's own
@@ -190,6 +196,10 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    /// Growing the system partition over cache, for system images larger
+    /// than the factory system partition: what it takes, and a swipe to
+    /// start. Cancro-only; restarts into recovery when done.
+    ExpandSystem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,12 +237,20 @@ pub enum Confirm {
     RemoveSystem,
     /// Install the system the installer holds with the room chosen.
     InstallSystem,
+    /// Grow the system partition over cache.
+    ExpandSystem,
 }
 
 /// What a control does when touched.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open(Screen),
+    /// A tap on the owner's portrait on the About page. Five in a row open
+    /// the hidden rainbow cat.
+    AvatarTap,
+    /// The one-click Magisk row: the zip and its app are looked for in
+    /// internal storage, so the file list never has to be gone through.
+    InstallMagiskNow,
     /// Leave the decrypt page for the page it was opened from; the page
     /// the recovery started on, for the home page without keeping it
     /// behind.
@@ -240,6 +258,9 @@ pub enum Action {
     /// Try opening the data partition again, after it did not open.
     OpenData,
     Back,
+    /// Put the panel to sleep now, as the power key does when nothing is
+    /// under it; the next touch wakes it.
+    Sleep,
     Theme { dark: bool },
     Toggle(Switch),
     RebootTarget(usize),
@@ -329,6 +350,9 @@ pub enum Action {
     EditEntry,
     /// Install the file the file page shows.
     InstallEntry,
+    /// Open a place's folder to choose what a one-click install takes: a
+    /// Magisk module, or an app to put into the system.
+    ChooseInstallAs(install::InstallAs),
     /// Write the file the editor page shows as it now stands.
     SaveText,
     /// Open the page of the permissions of the entry the file page shows.
@@ -404,6 +428,12 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Back,
+    /// The home key on the strip under the panel.
+    Home,
+    /// The menu key on the strip under the panel. The recovery has no menu
+    /// of its own: the key works what the light is on, as the power key
+    /// does, and goes back when nothing is lit.
+    Menu,
 }
 
 /// Where a screenshot went.
@@ -433,6 +463,8 @@ pub enum Effect {
     Screenshot { storage: bool },
     /// Offer internal storage to a computer over USB, or stop.
     FileTransfer(bool),
+    /// Grow the system partition over cache, restarting into recovery.
+    ExpandSystem,
     /// Start receiving a package over USB.
     Sideload,
     /// Start installing the file at this path from the top of a place,
@@ -441,6 +473,16 @@ pub enum Effect {
     /// Start installing the file at this full path, opened in the file
     /// manager, telling how it goes as [`Effect::Sideload`] does.
     InstallPath(String),
+    /// Unpack the Magisk module at this full path into where Magisk merges
+    /// modules from, telling how it goes as [`Effect::Sideload`] does.
+    InstallModule(String),
+    /// Put the APK at this full path where Android finds it, telling how it
+    /// goes as [`Effect::Sideload`] does.
+    InstallApp(String),
+    /// One tap to install Magisk from a file: an APK is put where Android
+    /// finds it; a Magisk zip is flashed normally and its companion APK is
+    /// put there once the flash succeeds.
+    InstallMagisk(String),
     /// Write the image the installer holds to `partition`, which lies in
     /// `place`, in the slots `pick` means there.
     Flash { partition: String, place: FlashPlace, pick: Pick },
@@ -597,6 +639,13 @@ pub enum Effect {
 
 enum Drag {
     Idle,
+    /// A finger on the status bar: pulled down far enough, or lifted where
+    /// it came down, it opens the control centre. `dy` is how far the page
+    /// has followed it so far, for the draw to show under the finger.
+    PullDown { x0: f32, y0: f32, dy: f32 },
+    /// A finger in the control centre pulling it back up: `dy` is how far
+    /// the panel has followed the finger up.
+    PullUp { y0: f32, dy: f32 },
     /// Finger down and not yet past the touch slop. `edge` is set when the
     /// press began at a screen edge (true for the left one).
     /// `at` is when it came down: held long enough over an entry of the file
@@ -762,9 +811,22 @@ const REPEAT_MS: u64 = 50;
 /// the two waits this long, or until it is let go, before it does what it
 /// does alone.
 const CHORD_MS: u64 = 150;
+
+/// How long a frame of the rainbow cat's film stays up.
+const NYAN_FRAME_MS: u64 = 55;
 /// How far along its track the knob of a swipe-to-confirm control has to
 /// be let go to confirm.
 const SLID: f32 = 0.9;
+/// 控制中心卡片跟手的比例：手指拉过的距离乘上它，就是卡片走过的路。
+/// 配着打开的阈值（屏高的 18%）用，手指拉到阈值时卡片正好到位。
+const CARD_GAIN: f32 = 2.4;
+/// 卡片自己走位（抬上去、落回来）的弹簧响应时间。
+const CARD_PERIOD: f32 = 0.34;
+/// 下拉多深就打开控制中心：屏高的这个比例。卡片走到这里正好到位。
+const PULL_OPEN: f32 = 0.18;
+/// 控制中心完全打开时，背景压暗后还保留的亮度（255 全亮）。拉下来
+/// 的过程中背景跟着手指慢慢变暗到这一档，拉回去又慢慢亮回来。
+const CARD_DIM: f32 = 150.0;
 /// How long the power key held takes the knob the whole way along.
 const SLIDE_MS: u64 = 700;
 /// The response, in seconds, of the spring the page scrolls on to show
@@ -1026,6 +1088,9 @@ struct Turn {
     /// Going back: the page in front is the page left; else the page
     /// opened.
     back: bool,
+    /// The control centre comes down over the page from the top instead
+    /// of sliding in from the right like a page opened over it.
+    down: bool,
     /// The page left, as it last showed.
     left: Canvas,
     /// How far from the left edge the page in front stands, in thousandths
@@ -1095,6 +1160,10 @@ pub struct App {
     /// theme, with their blurred versions as they are needed. A page can
     /// change its title in place, as work on files does once it ends.
     titles: Option<((&'static str, bool), Blurs, Blurs)>,
+    /// The home page's title art, kept apart while the control centre is
+    /// open: the live home behind it is drawn with these, then they give
+    /// the shown page's back.
+    home_titles: Option<((&'static str, bool), Blurs, Blurs)>,
     /// The icon and words of the current page's folding search bar, for
     /// its words and the theme.
     search_words: Option<((&'static str, bool), Canvas)>,
@@ -1129,6 +1198,9 @@ pub struct App {
     cue: Option<(bool, f32, Spring)>,
     title: Fade,
     bar: Fade,
+    /// When the rainbow cat's film started, so the frame shown follows the
+    /// clock rather than a count of redraws.
+    nyan_at: u64,
     /// A page was put up, or the file manager's folder changed: once it is
     /// rendered, the bar and its title stand as its scroll has them,
     /// without easing in or out.
@@ -1177,9 +1249,23 @@ pub struct App {
     /// How the page showed on the last frame, while it can be drawn so
     /// again: until it is rendered anew.
     shown: Option<View>,
+    /// The control centre's card, drawn once: toggles, brightness and the
+    /// grip, over a transparent screen so the page behind shows round it.
+    shade: Option<Canvas>,
+    /// 控制中心打开时垫在卡片底下的主页：按它自己的滚动位置画好存着，
+    /// 卡片开关不动它，切主题或换了语言才重画。
+    card_bg: Option<Canvas>,
+    /// 卡片自己走位的弹簧：从哪儿开始，以及终点是不是「抬出屏幕」。
+    card_spring: Option<(Spring, bool)>,
+    /// How far the control centre is pulled down while the finger moves,
+    /// in pixels; the draw holds the panel at this offset.
+    shade_pull: f32,
     /// A page sliding in over the page left, or off over the page gone
     /// back to.
     turn: Option<Turn>,
+    /// Set when the next opening is the control centre, which comes down
+    /// from the top instead of in from the right.
+    turn_down: bool,
     /// While a page slides: the page shown drawn on its own, and how it
     /// showed, to slide it again as it was while it shows the same.
     layer: Option<(View, Canvas)>,
@@ -1218,6 +1304,7 @@ impl App {
             drawn: Vec::new(),
             spare: Vec::new(),
             titles: None,
+            home_titles: None,
             search_words: None,
             chip: None,
             button_chip: None,
@@ -1234,6 +1321,7 @@ impl App {
             cue: None,
             title: title_fade(start == Screen::About),
             bar: bar_fade(start == Screen::About),
+            nyan_at: 0,
             snap: false,
             glow: None,
             term: None,
@@ -1254,10 +1342,15 @@ impl App {
             row_art: None,
             shown: None,
             turn: None,
+            turn_down: false,
             layer: None,
             stale: Vec::new(),
             cols: 0,
             backdrop: None,
+            shade: None,
+            card_bg: None,
+            card_spring: None,
+            shade_pull: 0.0,
             corners: 0.0,
             dirty: true,
             w,
@@ -1310,6 +1403,7 @@ impl App {
                 || self.seek.is_some()
                 || sliding
                 || self.cue.is_some()
+                || self.card_spring.is_some()
                 || self.title.moving(now)
                 || self.bar.moving(now)
                 || self.morph.is_some()
@@ -1335,7 +1429,23 @@ impl App {
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord].into_iter().flatten().min()
+        // The rainbow cat's next frame, while its page shows: the loop is to
+        // wake for it even with nothing else moving.
+        let cat = self.nyan_next(now);
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, cat].into_iter().flatten().min()
+    }
+
+    /// When the rainbow cat's next frame is due; `None` while its page is
+    /// not on screen. The frame shown follows the clock rather than a count
+    /// of redraws, so a loop that woke late skips ahead instead of running
+    /// the film slow.
+    fn nyan_next(&self, now: u64) -> Option<u64> {
+        if self.screen() != Screen::Nyan || !self.display_on {
+            return None;
+        }
+        crate::nyan::get()?;
+        let at = now.saturating_sub(self.nyan_at) / NYAN_FRAME_MS;
+        Some(self.nyan_at + (at + 1) * NYAN_FRAME_MS)
     }
 
     /// Whether a text field's cursor shows at `now`, and when it next turns;
@@ -1509,6 +1619,22 @@ impl App {
                 self.dirty = true;
             }
         }
+        // The rainbow cat's film rolls while its page is on screen.
+        if self.screen() == Screen::Nyan && self.display_on {
+            if let Some(film) = crate::nyan::get() {
+                let count = film.frames.len() as u64;
+                let at = now.saturating_sub(self.nyan_at) / NYAN_FRAME_MS % count;
+                if at as usize != self.state.nyan_frame {
+                    self.state.nyan_frame = at as usize;
+                    // The frame is drawn into the page itself, not laid over
+                    // it, so the page's rows are drawn again for it: marking
+                    // the screen dirty alone would only compose what was
+                    // drawn when the page opened, and the cat would sit
+                    // still.
+                    self.refresh_rows(0, self.h);
+                }
+            }
+        }
         self.follow_scroll(now);
         fx
     }
@@ -1589,6 +1715,9 @@ impl App {
         self.row_art = None;
         self.shown = None;
         self.layer = None;
+        // 卡片和它底下的主页都按主题、语言、读数画：读数变了就重画。
+        self.shade = None;
+        self.card_bg = None;
         self.spare.extend(self.drawn.drain(..).map(|(_, c)| c));
         self.dirty = true;
     }

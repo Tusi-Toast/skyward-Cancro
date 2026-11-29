@@ -74,6 +74,69 @@ impl App {
         self.frame.as_ref().expect("rendered above")
     }
 
+    /// The current page's large and small title art, made for it if the
+    /// page's title or theme changed since they were.
+    fn ensure_titles(&mut self, t: &Theme, f: &Fonts) {
+        let title = self.frame.as_ref().expect("rendered above").title;
+        let key = (title, self.state.dark);
+        if self.titles.as_ref().is_none_or(|(k, _, _)| *k != key) {
+            self.titles = Some((key, Blurs::new(widgets::big_title(t, f, title)), Blurs::new(widgets::small_title(t, f, title))));
+        }
+    }
+
+    /// 控制中心那张卡片，画一次存着：卡片开关、跟手都不动它，切主题或
+    /// 换了语言才重画（那时 `refresh` 把它清了）。
+    fn card_canvas(&mut self, f: &Fonts, info: &DeviceInfo) -> &Canvas {
+        if self.shade.is_none() {
+            let t = self.theme();
+            let cx = Ctx { t: &t, f, info, state: &self.state, term: self.term.as_ref(), band: None };
+            self.shade = Some(pages::render(Screen::Controls, &cx).canvas);
+        }
+        self.shade.as_ref().expect("made above")
+    }
+
+    fn card_height(&mut self, f: &Fonts, info: &DeviceInfo) -> f32 {
+        self.card_canvas(f, info).h as f32
+    }
+
+    /// 卡片此刻的高度与背景亮度：`y` 是它离休息位置的位移（负数是抬
+    /// 起来了），`lit` 是背景的亮度（255 全亮，CARD_DIM 是压到位）。
+    /// 卡片打开（y=0）时背景压暗，收起（y 抬到 -h）时背景亮回来。
+    fn card_pose(&mut self, now: u64, h: f32) -> (i32, u32) {
+        let lit = |p: f32| (CARD_DIM + (255.0 - CARD_DIM) * p.clamp(0.0, 1.0)).round() as u32;
+        if let Drag::PullUp { dy, .. } = self.drag {
+            let lift = (dy * CARD_GAIN).clamp(0.0, h);
+            return (-lift.round() as i32, lit(lift / h));
+        }
+        let y = match self.card_spring {
+            Some((spring, closing)) => {
+                let (v, done) = spring.at(now);
+                if done {
+                    self.card_spring = None;
+                    // 收起的动画走完了：卡片和它底下的主页缓存都可以放掉，
+                    // 下次再开时按当前滚动位置重新画，不会拿错位的旧背景。
+                    if closing {
+                        self.shade = None;
+                        self.card_bg = None;
+                    }
+                }
+                if closing { -h + v } else { v }
+            }
+            None => 0.0,
+        };
+        (y.round() as i32, lit((-y) / h))
+    }
+
+    /// 把背景压暗、把卡片放上去：卡片以外是透明的，主页从四角周围露出来。
+    /// 压暗的亮度由 `lit` 给，跟手——拉下来慢慢暗，拉回去慢慢亮回来。
+    fn draw_card(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, y: i32, lit: u32) {
+        if lit < 255 {
+            out.dim_below(0, lit);
+        }
+        let card = self.card_canvas(f, info);
+        out.lay(card, 0, y, 1.0);
+    }
+
     /// The current page rendered, all of it drawn.
     pub fn whole_frame(&mut self, f: &Fonts, info: &DeviceInfo) -> &Frame {
         let h = self.frame(f, info).canvas.h;
@@ -227,11 +290,7 @@ impl App {
         if self.toast.as_ref().is_some_and(|m| now >= m.1) {
             self.toast = None;
         }
-        let title = self.frame.as_ref().expect("rendered above").title;
-        let key = (title, self.state.dark);
-        if self.titles.as_ref().is_none_or(|(k, _, _)| *k != key) {
-            self.titles = Some((key, Blurs::new(widgets::big_title(&t, f, title)), Blurs::new(widgets::small_title(&t, f, title))));
-        }
+        self.ensure_titles(&t, f);
         if let Some(fold) = self.frame.as_ref().and_then(|fr| fr.fold) {
             let key = (fold.hint, self.state.dark);
             if self.search_words.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -293,7 +352,8 @@ impl App {
                 // A page opened shows nothing of itself until its edge comes
                 // in from the right: the page left alone shows.
                 let back = self.turn.as_ref().expect("sliding").back;
-                if !back && at >= self.w as i32 {
+                let down = self.turn.as_ref().expect("sliding").down;
+                if !back && !down && at >= self.w as i32 {
                     let left = &self.turn.as_ref().expect("sliding").left;
                     out.slide(left, left, at, shift, dim, self.corners);
                 } else {
@@ -308,16 +368,90 @@ impl App {
                     };
                     let turn = self.turn.as_ref().expect("sliding");
                     let (front, behind) = if back { (&turn.left, &page) } else { (&page, &turn.left) };
-                    out.slide(front, behind, at, shift, dim, self.corners);
+                    if down {
+                        out.slide_down(front, behind, at, dim);
+                    } else {
+                        out.slide(front, behind, at, shift, dim, self.corners);
+                    }
                     self.layer = Some((view, page));
                 }
             }
             None => {
                 self.layer = None;
-                self.paint_page(out, &t, Some((f, info)), &view);
+                if screen == Screen::Controls {
+                    // 控制中心是一张浮在主页上的圆角卡片：底下把主页按它
+                    // 自己的滚动位置画好存着（卡片开关不动它，切主题才重画），
+                    // 压暗之后把卡片放上去，四角外面露出主页。
+                    if self.card_bg.is_none() {
+                        let mut home = Canvas::new(out.w, out.h);
+                        if self.stack.len() > 1 {
+                            let saved = self.stack.last().copied().expect("the control centre is open");
+                            self.stack.pop();
+                            // 底下那页停在自己的滚动位置——不是控制中心的 0。
+                            // 用 0 画，画面会跳到顶上，还会去取没画过的行而崩。
+                            let at = self.stack.last().map_or(0.0, |s| s.1);
+                            self.frame = None;
+                            self.render(f, info, self.w);
+                            // 主页的大标题和搜索栏的字画跟当前页的不是一套：
+                            // 换上主页自己的，画完再换回来。主页有折叠搜索栏，
+                            // 它的字画没建就画不下去。
+                            let shown = self.titles.take();
+                            self.titles = self.home_titles.take();
+                            self.ensure_titles(&t, f);
+                            if let Some(fold) = self.frame.as_ref().and_then(|fr| fr.fold) {
+                                let key = (fold.hint, self.state.dark);
+                                if self.search_words.as_ref().is_none_or(|(k, _)| *k != key) {
+                                    self.search_words = Some((key, widgets::search_words(&t, f, fold.bar, fold.hint)));
+                                }
+                            }
+                            let home_view = View { scroll: at, offset: at, bar: 0.0, title: 0.0, light: None, caret: false, row: 0.0, pressing: None };
+                            self.paint_page(&mut home, &t, Some((f, info)), &home_view);
+                            self.home_titles = self.titles.take();
+                            self.titles = shown;
+                            self.stack.push(saved);
+                            self.frame = None;
+                            self.render(f, info, self.w);
+                        }
+                        self.card_bg = Some(home);
+                    }
+                    let bg = self.card_bg.as_ref().expect("the page behind the card is drawn above");
+                    out.lay(bg, 0, 0, 1.0);
+                    // 卡片的位置：上划跟手抬起来，松手走弹簧；静止时停在
+                    // 休息位置。背景跟着卡片压暗/亮回来，跟手。
+                    let h = self.card_height(f, info);
+                    let (y, lit) = self.card_pose(now, h);
+                    self.draw_card(out, f, info, y, lit);
+                } else {
+                    self.paint_page(out, &t, Some((f, info)), &view);
+                }
             }
         }
         self.shown = Some(view);
+
+        // 下拉时主页停在原地，卡片从屏幕上方跟着手指下来；卡片只到内容
+        // 为止，四周留边，不再是一块铺满的白板。上划时卡片跟着手指抬
+        // 起来（控制中心分支自己画），这里只管还没打开时的下拉。
+        match self.drag {
+            Drag::PullDown { dy, .. } if dy > 0.0 && self.screen() != Screen::Controls => {
+                self.shade_pull = dy;
+                let h = self.card_height(f, info);
+                // 手指拉过打开的阈值那一下，卡片正好落到休息位置：松手
+                // 打开时不跳。再拉也不动，背景压到最暗。
+                let travel = (self.h as f32 * PULL_OPEN).max(1.0);
+                let p = (dy / travel).clamp(0.0, 1.0);
+                let y = (-h * (1.0 - p)).round() as i32;
+                let lit = (CARD_DIM + (255.0 - CARD_DIM) * (1.0 - p)).round() as u32;
+                self.draw_card(out, f, info, y, lit);
+            }
+            // 控制中心收起的最后一段：卡片自己抬出去，压在主页上，抬到
+            // 顶就没影了。
+            _ if self.screen() != Screen::Controls && self.card_spring.is_some() => {
+                let h = self.card_height(f, info);
+                let (y, lit) = self.card_pose(now, h);
+                self.draw_card(out, f, info, y, lit);
+            }
+            _ => {}
+        }
 
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
         if let Some((text, _)) = &self.toast {
@@ -354,6 +488,11 @@ impl App {
             }
         };
         let frame = self.frame.as_ref().expect("a page is drawn from its frame");
+        // 控制中心底下实时画主页时，About 页的光场可能还没建（打开控制
+        // 中心时 settle_page 把它清了）：就地补上，别让页面画不下去。
+        if frame.hero.is_some() && self.glow.is_none() {
+            self.glow = Some(glow::GlowClock::new(t.hero.glow, 0));
+        }
         let (_, big, small) = self.titles.as_mut().expect("a page's titles are drawn with it");
         // The row a finger holds darkens as part of the page, under what is
         // laid over the page.
@@ -502,17 +641,23 @@ impl App {
     /// [`Turn`].
     fn slid(&mut self, now: u64) -> Option<(i32, i32, f32)> {
         let turn = self.turn.as_mut()?;
-        let spring = *turn.spring.get_or_insert_with(|| {
-            if turn.back {
-                Spring::new(now, -1000.0, 0.0, BACK_PERIOD)
-            } else {
-                Spring::new(now, 1000.0, -OPEN_SPEED * 1000.0, OPEN_PERIOD)
-            }
+        let down = turn.down;
+        let spring = *turn.spring.get_or_insert_with(|| match (down, turn.back) {
+            // 控制中心从顶上下来，返回时再抬上去。
+            (true, true) => Spring::new(now, 0.0, -OPEN_SPEED * 1000.0, OPEN_PERIOD),
+            (true, false) => Spring::new(now, -1000.0, OPEN_SPEED * 1000.0, OPEN_PERIOD),
+            (false, true) => Spring::new(now, -1000.0, 0.0, BACK_PERIOD),
+            (false, false) => Spring::new(now, 1000.0, -OPEN_SPEED * 1000.0, OPEN_PERIOD),
         });
         let (x, done) = spring.at(now);
         if done {
             self.backdrop = self.turn.take().map(|t| t.left);
             return None;
+        }
+        if down {
+            // 前页顶边的位置，负数是还在屏幕上面。
+            let y = (x as f32 / 1000.0 * self.h as f32).round() as i32;
+            return Some((y, 0, BEHIND_DIM * (1.0 + x as f32 / 1000.0)));
         }
         // Where the page in front stands, in screen widths from the left
         // edge.

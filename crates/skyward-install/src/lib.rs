@@ -4,12 +4,14 @@
 //! script inside them, and partition images, which are written here.
 
 pub mod adb;
+pub mod app;
 pub mod asked;
 pub mod blockmap;
 pub mod commands;
 pub mod fuse;
 pub mod image;
 pub mod keep;
+pub mod module;
 pub mod ota;
 pub mod package;
 pub mod script;
@@ -179,6 +181,13 @@ pub enum Outcome {
     Ran { wipe_cache: bool },
     /// The system of this name is installed beside the installed one.
     SystemInstalled { name: String },
+    /// A Magisk module unpacked into where Magisk merges them from; its
+    /// name, as `module.prop` says it.
+    ModuleInstalled { name: String },
+    /// An app's APK put where Android finds it; its name, and `downloaded`
+    /// when it went to the shared storage's Download folder instead of the
+    /// system, which would not take it.
+    AppInstalled { name: String, downloaded: bool },
     /// Stopped before anything was written.
     Cancelled,
     /// Not installed, for this reason; nothing was written.

@@ -46,8 +46,9 @@ toml = "0.9.8"
 [profile.release]
 opt-level = "z"
 # Optimizing across crates at link time does it at the binary's level,
-# for size, over the UI's own.
-lto = false
+# for size, over the UI's own. The whole program is optimized at once here
+# because the recovery partition it has to fit in is 16 MiB with the kernel.
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

@@ -28,6 +28,8 @@ const SYS_BLOCK: &str = "/sys/class/block";
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceInfo {
     pub model: String,
+    /// The installed ROM's own name, such as `MoKee A10`, where it says one.
+    pub product: Option<String>,
     pub codename: String,
     pub soc: Option<skyward_config::Names>,
     pub cpu: Cpu,
@@ -159,14 +161,16 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
     Ok(DeviceInfo {
         // The system names the exact edition; the configured model covers a
         // system whose partitions are not mounted.
-        model: system.get("ro.product.marketname").unwrap_or_else(|| cfg.device.model.clone()),
+        // 这台机装什么 ROM 都还是 Mi 3 / Mi 4；ROM 自己的名字另说。
+        model: cfg.device.model.clone(),
+        product: system.get("ro.product.marketname").or_else(|| system.get("ro.product.model")),
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
         cpu: cpu(Path::new(CPU))?,
         ram_kib: mem_total(&read("/proc/meminfo")?)?,
         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
         screen: d.diagonal,
-        os_version: system.get(&cfg.device.os_version_prop),
+        os_version: rom_version(&system, cfg),
         android: system.get("ro.build.version.release"),
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
@@ -178,6 +182,22 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         snapshot: skyward_vab::snapshot_state()?,
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
     })
+}
+
+/// The version line the pages show for the installed ROM. ROMs whose own
+/// version string does not name their maker get the name read from a prop
+/// of theirs: MIUI's `V9.2.2.0.MXDCNEK` carries no `MIUI` — the ui version
+/// prop is what says it; MoKee likewise. ROMs that say it themselves
+/// (LineageOS, and the rest) pass the string through as it stands.
+fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
+    let raw = system.get(&cfg.device.os_version_prop)?;
+    if system.get("ro.miui.ui.version.name").is_some() {
+        Some(format!("MIUI {raw}"))
+    } else if system.get("ro.mokee.version").is_some() || system.get("ro.mk.version").is_some() {
+        Some(format!("MoKee {raw}"))
+    } else {
+        Some(raw)
+    }
 }
 
 /// The property Android keeps its time zone under, by the zone's name in
@@ -245,7 +265,9 @@ impl SystemProps {
         }
         let read = match skyward_vab::current_slot()? {
             Some(slot) => installed_props(slot),
-            None => Ok(HashMap::new()),
+            // 非A/B 的机器没有槽位：system 分区只有一份，挂上读它的
+            // build.prop，读完摘下。
+            None => unmounted_props(),
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
         if PROPS_UNREAD.lock().expect("nothing panics while it is held").untold(why.as_deref()) {
@@ -269,12 +291,47 @@ const PROP_ORDER: [&str; 8] = ["system", "system_ext", "system_dlkm", "vendor", 
 /// What init names the properties the bootloader passes.
 const BOOT_PROPS: &str = "ro.boot.";
 
-/// The installed system's build properties from its mounted partitions, in
+/// The installed system's properties from its mounted partitions, in
 /// init's order. Partitions init does not list, such as Xiaomi's mi_ext,
 /// come after the ones it does. Init has the properties the bootloader
 /// passes before it reads any of these, and a file may import another named
 /// after them, as Xiaomi's odm imports what each hardware version sets; so
 /// they come first here too, the same in a recovery as in the system.
+/// The build properties of a phone without slots: system (and vendor, where
+/// it has one) mounted read-only just long enough to read their
+/// build.prop files, in the order init reads them in, then let go.
+fn unmounted_props() -> Result<HashMap<String, String>> {
+    let by_name = Path::new(skyward_block::BY_NAME);
+    let mut props = HashMap::new();
+    for (part, files) in
+        [("system", &["build.prop", "system/build.prop"][..]), ("vendor", &["default.prop", "build.prop"][..])]
+    {
+        if !by_name.join(part).try_exists()? {
+            continue;
+        }
+        let at = Path::new("/").join(part);
+        let own = !skyward_block::mount::is_mount_point(&at)?;
+        if own {
+            skyward_block::mount::mount_ro(&by_name.join(part), &at)
+                .with_context(|| format!("mount {} to read its build properties", part))?;
+        }
+        for f in files {
+            let path = at.join(f);
+            match fs::metadata(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+                Ok(_) => {}
+            }
+            rsproperties::load_properties_from_file(&path, None, "u:r:init:s0", &mut props)
+                .with_context(|| format!("read {}", path.display()))?;
+        }
+        if own {
+            let _ = skyward_block::mount::umount(&at);
+        }
+    }
+    Ok(props)
+}
+
 pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
     let base = |m: &skyward_vab::Mounted| -> String {
         m.partition.strip_suffix(slot.suffix()).expect("mounted partitions carry the slot suffix").to_string()
@@ -382,7 +439,7 @@ fn kernel_release() -> Result<String> {
     Ok(release.to_str().context("kernel release is not UTF-8")?.to_string())
 }
 
-fn storage() -> Result<Storage> {
+pub fn storage() -> Result<Storage> {
     let link = Path::new(skyward_block::BY_NAME).join("userdata");
     let dev = fs::canonicalize(&link).with_context(|| format!("resolve {}", link.display()))?;
     let name = dev.file_name().ok_or_else(|| anyhow!("{} has no device name", dev.display()))?;
@@ -390,6 +447,12 @@ fn storage() -> Result<Storage> {
     let data = Path::new("/data");
     let free = if is_mountpoint(data)? { Some(skyward_block::mount::space(data).context("read the room in /data")?.free) } else { None };
     Ok(Storage { total: sectors * 512, free })
+}
+
+/// The room left in /data at this moment: the device details are gathered
+/// before the partition is opened, so pages drawn later ask again.
+pub fn data_free_now() -> Option<u64> {
+    skyward_block::mount::space(Path::new("/data")).ok().map(|s| s.free)
 }
 
 /// A directory is a mountpoint when it lives on a different filesystem from

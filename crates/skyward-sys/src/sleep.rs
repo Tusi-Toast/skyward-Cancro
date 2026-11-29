@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,7 +59,16 @@ pub struct Sleeper {
 
 impl Sleeper {
     pub fn start() -> Result<Sleeper> {
-        fs::write(MEM_SLEEP, "s2idle").with_context(|| format!("write s2idle to {MEM_SLEEP}"))?;
+        // Choosing how `mem` suspends only exists from 4.1 on: it is what lets
+        // a phone sleep without the SoC's own low-power state, s2idle, on the
+        // kernels that have it. A 3.4 kernel such as cancro's has no such file,
+        // and sleeps through `mem` alone; that is not a failure. A file that is
+        // there but refuses the value is.
+        if let Err(e) = fs::write(MEM_SLEEP, "s2idle") {
+            if Path::new(MEM_SLEEP).exists() {
+                return Err(e).with_context(|| format!("write s2idle to {MEM_SLEEP}"));
+            }
+        }
         let (tell, told) = worker::telling().context("make the sleeper's wake pipe")?;
         let leave = Arc::new((Mutex::new(Leave { allowed: false, not_before: Instant::now() }), Condvar::new()));
         let shared = leave.clone();

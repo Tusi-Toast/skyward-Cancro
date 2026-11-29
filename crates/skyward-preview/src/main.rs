@@ -1592,6 +1592,7 @@ fn whole_page(app: &mut App, f: &Fonts, info: &DeviceInfo) -> Canvas {
 fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
     DeviceInfo {
         model: "Xiaomi 17 Ultra by Leica".into(),
+        product: None,
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
         cpu: Cpu { cores: 8, max_khz: Some(4_608_000) },

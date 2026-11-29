@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 static MTP: AtomicBool = AtomicBool::new(false);
 
-/// What the port offers while nothing else has it.
+/// What the port offers while nothing else has it: the kernel's own f_mtp
+/// holds no FunctionFS instance, so adb goes beside it always — the channel
+/// the phone can still be repaired through.
 pub fn resting() -> &'static str {
     if MTP.load(Ordering::Relaxed) {
         "mtp,adb"
@@ -19,8 +21,8 @@ pub fn resting() -> &'static str {
     }
 }
 
-/// Whether MTP goes beside adb while the port rests: from when its function
-/// has its descriptors until it goes.
+/// Whether file transfer is what the port offers at rest: from when the
+/// service is asked for until it goes.
 pub fn set_mtp(on: bool) {
     MTP.store(on, Ordering::Relaxed);
 }

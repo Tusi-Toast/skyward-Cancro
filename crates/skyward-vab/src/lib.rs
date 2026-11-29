@@ -265,7 +265,14 @@ impl Update {
 
 pub fn snapshot_state() -> Result<SnapshotState> {
     if !skyward_block::mount::is_mount_point(Path::new(METADATA))? {
-        return Ok(SnapshotState::Unknown);
+        // 没有 metadata 分区的机型（如 cancro）根本没有虚拟 A/B：不是
+        // 读不到，是没有更新这回事，主页也就不用挂一条"无法读取"。
+        let has_metadata = Path::new(skyward_block::BY_NAME).join("metadata").exists()
+            || skyward_block::ensure_by_name().ok().is_some_and(|dir| dir.join("metadata").exists());
+        return Ok(match has_metadata {
+            true => SnapshotState::Unknown,
+            false => SnapshotState::None,
+        });
     }
     Ok(read_state(Path::new(OTA_DIR))?.phase())
 }

@@ -7,13 +7,15 @@ use super::*;
 const WAIT_OR_STOP: Text = texts::toast::back::WAIT_OR_STOP;
 
 impl App {
-    /// Open `screen` over the page shown, sliding in over it.
+    /// Open `screen` over the page shown, sliding in over it. The control
+    /// centre comes down from the top of the screen instead.
     pub(super) fn open(&mut self, screen: Screen) {
         self.leave(false);
         self.push(screen);
     }
 
     pub(super) fn push(&mut self, screen: Screen) {
+        self.shade = None;
         self.stack.push((screen, 0.0, Focus::Unset));
         self.settle_page();
         self.refresh();
@@ -34,13 +36,25 @@ impl App {
         // The `<` comes up with the finger, before its page goes.
         let view = View { pressing: None, ..view };
         let t = self.theme();
-        self.paint_page(&mut left, &t, None, &view);
+        if self.screen() == Screen::Controls {
+            // 控制中心那片就是「压暗的主页 + 半透明卡片」：整屏留影，
+            // 幻灯片才不是一张只有卡片的空页。
+            if let Some(bg) = &self.card_bg {
+                left.lay(bg, 0, 0, 1.0);
+            }
+            left.dim_below(0, CARD_DIM as u32);
+            if let Some(card) = &self.shade {
+                left.lay(card, 0, 0, 1.0);
+            }
+        } else {
+            self.paint_page(&mut left, &t, None, &view);
+        }
         // A page left within the first frames of sliding in, before it was
         // drawn across, shows its colour where it was not drawn yet.
         if let Some(fr) = self.frame.as_ref().filter(|_| self.cols < self.w) {
             left.fill_rect(self.cols as f32, 0.0, (self.w - self.cols) as f32, self.h as f32, fr.bg);
         }
-        self.turn = Some(Turn { back, left, spring: None });
+        self.turn = Some(Turn { back, down: std::mem::take(&mut self.turn_down), left, spring: None });
         self.dirty = true;
     }
 
@@ -72,6 +86,27 @@ impl App {
             cancel,
         });
         self.dirty = true;
+    }
+
+    /// Go back to the home page, as the phone's own home key does: every
+    /// page on the stack is left the way back leaves it, and a page that
+    /// will not be left, such as one writing the boot partitions, stops the
+    /// way there where it stands.
+    pub(super) fn home(&mut self, now: u64) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        // The stack only ever shrinks here; the bound is a stop against a
+        // page that keeps its place.
+        for _ in 0..self.stack.len() {
+            if self.stack.len() <= 1 {
+                break;
+            }
+            let left = self.stack.len();
+            fx.extend(self.back(now));
+            if self.stack.len() >= left {
+                break;
+            }
+        }
+        fx
     }
 
     /// Go back a page. Leaving the installing page stops what can be
@@ -118,6 +153,9 @@ impl App {
                 self.state.file = None;
                 self.state.asking_delete = false;
             }
+            // Taps on the portrait count only while its page shows: leaving
+            // it starts the count over.
+            Screen::About => self.state.avatar_taps = 0,
             // Changes not saved are given up only by going back again while
             // the warning shows.
             Screen::Editor => {
@@ -255,13 +293,32 @@ impl App {
                 Install::Idle | Install::Ending => {}
             }
         }
+        let mut card = None;
         if !morph {
-            self.leave(true);
+            // 选文件的页面没选就走了：一键安装的指向也一并收回去，别让
+            // 下一次普通的刷入错走那条路。
+            if matches!(left, Screen::Choose(_)) {
+                self.state.install_as = InstallAs::Update;
+            }
+            if left == Screen::Controls {
+                // 控制中心不走二级页面的返回动画：卡片像上划收起那样，
+                // 自己抬到屏幕上方去，底下主页跟着亮回来。
+                let h = self.frame.as_ref().map_or(self.h as f32, |fr| fr.canvas.h as f32);
+                self.card_spring = Some((Spring::new(now, h, 0.0, CARD_PERIOD), true));
+                self.shown = None;
+                card = self.shade.take();
+            } else {
+                self.leave(true);
+            }
         }
         self.stack.pop();
         self.state.confirm = 0.0;
         self.settle_page();
         self.refresh();
+        // 收起动画还要用这张卡片：刷新把它清掉的，放回去。
+        if card.is_some() {
+            self.shade = card;
+        }
         // Coming back to the list of backups looks for them again: one may
         // have been made, deleted or opened up to be read since. So does
         // coming back to the partitions after work on one, which may have

@@ -30,10 +30,24 @@ const TICKS_REST: Duration = Duration::from_millis(40);
 /// the click is taken away. So each click is loaded as it is played, at the
 /// strength the slider gives, and taken away once it has played out.
 pub struct Haptics {
+    backend: Backend,
+    strength: Strength,
+}
+
+/// How the motor is played. Modern drivers take force-feedback effects;
+/// older ones, such as the MSM8974 in cancro, only take a whole number of
+/// milliseconds written to a timed_output sysfs node.
+enum Backend {
+    ForceFeedback(Ff),
+    TimedOutput(File),
+}
+
+/// The force-feedback side, kept as its own value so the timed-output
+/// backend needs none of it.
+struct Ff {
     dev: File,
     click: Click,
     ticks: Click,
-    strength: Strength,
     /// Whether the driver is given the strength in the samples it plays.
     scale_samples: bool,
     /// The click playing, by its slot and its count, until it is taken
@@ -41,6 +55,9 @@ pub struct Haptics {
     playing: Arc<Mutex<Option<(i16, u64)>>>,
     clicks: u64,
 }
+
+/// The sysfs node old Android vibration drivers take milliseconds on.
+const TIMED_OUTPUT: &str = "/sys/class/timed_output/vibrator/enable";
 
 /// What a click is.
 enum Click {
@@ -53,38 +70,85 @@ enum Click {
 }
 
 impl Haptics {
-    /// The force-feedback device and the configured click. Loading a click
-    /// fills the driver's queue with what it plays, so the click is loaded
-    /// only as it is played.
+    /// Open the motor the configuration describes. If the phone has no
+    /// force-feedback input device, fall back to the timed-output node that
+    /// older Android vibration drivers expose, where a click is simply a
+    /// number of milliseconds to run the motor for. A phone with neither
+    /// has no motor to play.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
-        let (path, dev) = motor()?;
-        let hz = resonance(&cfg.resonance)?;
-        let click = match cfg.click {
-            Some(id) => {
-                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Kept(id)
+        match motor() {
+            Ok((path, dev)) => {
+                let hz = resonance(&cfg.resonance)?;
+                let click = match cfg.click {
+                    Some(id) => {
+                        eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
+                        Click::Kept(id)
+                    }
+                    None => {
+                        eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+                        Click::Samples { data: made(hz), rate: RATE }
+                    }
+                };
+                let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
+                Ok(Haptics {
+                    backend: Backend::ForceFeedback(Ff {
+                        dev,
+                        click,
+                        ticks,
+                        scale_samples: cfg.scale_samples,
+                        playing: Arc::new(Mutex::new(None)),
+                        clicks: 0,
+                    }),
+                    strength: cfg.strength,
+                })
             }
-            None => {
-                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Samples { data: made(hz), rate: RATE }
+            Err(_) => {
+                let file = OpenOptions::new().write(true).open(TIMED_OUTPUT)
+                    .with_context(|| format!("open {TIMED_OUTPUT}"))?;
+                eprintln!("haptics {TIMED_OUTPUT}: no force-feedback motor, clicking with timed output");
+                Ok(Haptics { backend: Backend::TimedOutput(file), strength: cfg.strength })
             }
-        };
-        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
-        Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+        }
     }
 
     /// One short click at the strength the slider's `position` gives, after
     /// taking away one still playing. Gives how long it plays.
     pub fn click(&mut self, position: f32) -> Result<Duration> {
-        self.start(false, share(&self.strength, position))
+        let strength = share(&self.strength, position);
+        match &mut self.backend {
+            Backend::ForceFeedback(ff) => ff.start(false, strength),
+            Backend::TimedOutput(file) => timed_output(file, strength, CLICK_MS),
+        }
     }
 
     /// The ticks of the screen going off, as strong as the phone's own
     /// system plays them whatever the slider says. Gives how long they play.
     pub fn ticks(&mut self) -> Result<Duration> {
-        self.start(true, TICKS_STRENGTH)
+        match &mut self.backend {
+            Backend::ForceFeedback(ff) => ff.start(true, TICKS_STRENGTH),
+            Backend::TimedOutput(file) => timed_output(file, TICKS_STRENGTH, TICKS_MS),
+        }
     }
+}
 
+/// The length of a click, and of the screen going off's ticks, on a motor
+/// driven by timed output. The strength scales them from the lightest to
+/// the fullest, as it does the samples of a force-feedback motor. Old Android
+/// motors such as cancro's need a longer run than a force-feedback click to
+/// be felt at all, so these are longer than a sample's play time: with the
+/// slider at its lightest (0.5 of the strength) a click still runs 22 ms.
+const CLICK_MS: u64 = 45;
+const TICKS_MS: u64 = 90;
+
+/// Run a timed-output motor at `strength` of `full` milliseconds. A motor
+/// of this kind takes no waveform and no scale but the time it runs for.
+fn timed_output(file: &mut File, strength: f32, full: u64) -> Result<Duration> {
+    let ms = (full as f32 * strength.clamp(0.0, 1.0)).round() as u64;
+    file.write_all(ms.to_string().as_bytes()).context("write the motor's run time")?;
+    Ok(Duration::from_millis(ms))
+}
+
+impl Ff {
     /// Play the ticks, or else the click, at `share` of its full strength,
     /// after taking away what still plays.
     fn start(&mut self, ticks: bool, share: f32) -> Result<Duration> {
@@ -219,17 +283,24 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         custom_len: len as u32,
         custom_data: data,
     };
+    // The void pointer the effect keeps its own data through is as wide as
+    // the phone's pointers, so the union that holds a periodic effect is a
+    // word narrower on a 32-bit one.
+    #[cfg(target_pointer_width = "64")]
+    type EffectUnion = [u64; 4];
+    #[cfg(target_pointer_width = "32")]
+    type EffectUnion = [u32; 7];
+    // The union holds the periodic effect; it is exactly as large.
+    const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<EffectUnion>());
     let mut effect = libc::ff_effect {
         type_: FF_PERIODIC,
         id: -1,
         direction: 0,
         trigger: libc::ff_trigger { button: 0, interval: 0 },
         replay: libc::ff_replay { length: 0, delay: 0 },
-        u: [0; 4],
+        u: EffectUnion::default(),
     };
-    // The union holds the periodic effect; it is exactly as large.
-    const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<[u64; 4]>());
-    effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, [u64; 4]>(periodic) };
+    effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, EffectUnion>(periodic) };
     // EVIOCSFF: _IOW('E', 0x80, struct ff_effect)
     let size = std::mem::size_of::<libc::ff_effect>() as u32;
     let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;

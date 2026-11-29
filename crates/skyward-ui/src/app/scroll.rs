@@ -54,6 +54,12 @@ impl App {
     /// page follows with growing resistance; coming back undoes the pull
     /// before the page scrolls again.
     pub(super) fn drag_by(&mut self, d: f32) {
+        // A page with nothing to scroll stays put: the pull past an end
+        // would only rock the whole screen, which on the film's page reads
+        // as the picture sliding.
+        if self.frame.as_ref().is_some_and(|fr| fr.fixed) {
+            return;
+        }
         self.dirty = true;
         let mut d = d;
         if self.pull != 0.0 {

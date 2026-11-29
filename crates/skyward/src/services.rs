@@ -576,6 +576,15 @@ pub fn running(path: &str) -> Option<u32> {
     })
 }
 
+/// Wait for `pid` to leave /proc, for kernels that have no pidfd_open.
+fn watch_proc(pid: u32) -> Result<()> {
+    let dir = Path::new("/proc").join(pid.to_string());
+    while dir.exists() {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Wait for a process that is not our child to exit.
 fn wait_for(pid: u32) -> Result<()> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
@@ -584,6 +593,11 @@ fn wait_for(pid: u32) -> Result<()> {
         // It exited between being found and being opened.
         if e.raw_os_error() == Some(libc::ESRCH) {
             return Ok(());
+        }
+        // A kernel before 5.3 has no pidfd_open at all: the process is
+        // watched through /proc instead.
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            return watch_proc(pid);
         }
         return Err(e).context("open a pidfd");
     }

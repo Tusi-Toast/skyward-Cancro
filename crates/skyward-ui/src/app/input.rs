@@ -96,8 +96,21 @@ impl App {
                     d.hits.iter().find(|h| h.rect.contains(x, y - top)).map(|h| (h.action, Rect { y: h.rect.y + top, ..h.rect }))
                 } else if let Some((p, top)) = on_strip {
                     p.hits.iter().find(|h| h.rect.contains(x, y - top)).map(|h| (h.action, Rect { y: h.rect.y + top, ..h.rect }))
-                } else if self.bar.on && y < widgets::bar_bottom(&t) {
-                    None
+                } else if self.screen() != Screen::Controls
+                    && !self.frame.as_ref().and_then(|fr| fr.hit(x, y + scroll)).is_some_and(|h| matches!(h.action, Action::AvatarTap))
+                    && y < t.m.content_top - m.dp(8.0)
+                {
+                    // 状态栏加标题栏（直到内容开始之前的那一整块）到处都能
+                    // 下拉，不只在主页：二级页面（关于本机、设置等）从
+                    // 标题栏下滑也一样能打开控制中心。返回键 `<` 已经在
+                    // 前面拦下，这里不会误吞它。
+                    // 控制中心自己必须排除：它的圆钮和亮度条就画在卡片
+                    // 上半部（y≈125~470），全落在这块热区里。若不排除，
+                    // 点任何按钮都会被当成「再下拉」吞掉，一个都按不动。
+                    // 关于页的头像也压在这块热区里，但连点它是彩蛋入口，
+                    // 不能当成下拉吞掉。
+                    self.drag = Drag::PullDown { x0: x, y0: y, dy: 0.0 };
+                    return fx;
                 } else {
                     // A search bar folding away answers only on what is
                     // left of it.
@@ -105,6 +118,11 @@ impl App {
                     fr.and_then(|fr| fr.hit(x, y + scroll).filter(|h| fr.shown(h.rect, scroll).is_some_and(|r| r.contains(x, y))))
                         .map(|h| (h.action, h.rect))
                 };
+                // 控制中心里没落在开关上的手指：往上拖把它收回去。
+                if hit.is_none() && self.screen() == Screen::Controls {
+                    self.drag = Drag::PullUp { y0: y, dy: 0.0 };
+                    return fx;
+                }
                 let action = hit.map(|h| h.0);
                 // A row of the page darkens behind its words a moment after
                 // the finger lands on it, if the finger stays.
@@ -164,6 +182,18 @@ impl App {
                         self.let_row_go(now);
                     }
                 }
+                Drag::PullDown { x0, y0, dy: _ } => {
+                    self.tracker.add(now, y);
+                    let dy = (y - y0).max(0.0);
+                    self.dirty = true;
+                    self.drag = Drag::PullDown { x0, y0, dy };
+                }
+                Drag::PullUp { y0, dy: _ } => {
+                    self.tracker.add(now, y);
+                    let dy = (y0 - y).max(0.0);
+                    self.dirty = true;
+                    self.drag = Drag::PullUp { y0, dy };
+                }
                 Drag::Scroll { last } => {
                     self.tracker.add(now, y);
                     self.drag_by(last - y);
@@ -208,6 +238,13 @@ impl App {
                         p.lift(now);
                     }
                     fx.extend(self.act(a, now));
+                    // A tap that lands on a row gives the finger a click, as
+                    // the phone's own interface does. The strength slider
+                    // moves and the long-press gestures add their own tap,
+                    // so only a plain press with an action is added here.
+                    if self.state.vibrate {
+                        fx.push(Effect::Haptic);
+                    }
                 }
                 Drag::Press { x, y, action: None, .. } if self.screen() == Screen::Editor => self.place_caret(f, x, y + scroll),
                 Drag::History { pitch, .. } => {
@@ -217,6 +254,51 @@ impl App {
                     if speed.abs() >= m.dp(MIN_FLING_DP) {
                         let speed = speed.clamp(-m.dp(MAX_FLING_DP), m.dp(MAX_FLING_DP));
                         self.glide = Some((Fling::new(now, 0.0, speed, self.px_per_dp * 160.0), pitch, 0));
+                    }
+                }
+                Drag::PullDown { dy, .. } => {
+                    // 卡片跟着手指落到位了：直接打开，卡片就停在这里，不跳。
+                    // 没拉到打开那么深：卡片自己缩回屏幕上方。
+                    if self.screen() != Screen::Controls {
+                        let h = self.shade.as_ref().map_or(0.0, |c| c.h as f32);
+                        let travel = (self.h as f32 * PULL_OPEN).max(1.0);
+                        if h > 0.0 && dy >= travel {
+                            self.card_spring = None;
+                            self.stack.push((Screen::Controls, 0.0, Focus::Unset));
+                            self.settle_page();
+                            self.refresh();
+                            fx.extend(self.arrive_at(Screen::Controls));
+                        } else if h > 0.0 {
+                            let y = (-h + dy * CARD_GAIN).clamp(-h, 0.0);
+                            self.card_spring = Some((Spring::new(now, y + h, 0.0, CARD_PERIOD), true));
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Drag::PullUp { y0, dy, .. } => {
+                    // 卡片被手指抬到位了：收起来（卡片自己抬上去，不跳）。
+                    // 点在卡片下面的阴影空白处没怎么动，也把它收回去。
+                    if self.screen() == Screen::Controls {
+                        let h = self.frame.as_ref().map_or(self.h as f32, |fr| fr.canvas.h as f32);
+                        let lift = (dy * CARD_GAIN).clamp(0.0, h);
+                        let tapped = dy < m.dp(8.0) && y0 > h;
+                        if lift >= h * 0.9 || tapped {
+                            // 卡片画布留着：收起的动画还要用它。
+                            let card = self.shade.take();
+                            if self.stack.len() > 1 {
+                                self.stack.pop();
+                                self.shown = None;
+                                self.settle_page();
+                                self.refresh();
+                                self.shade = card;
+                                self.card_spring = Some((Spring::new(now, h - lift, 0.0, CARD_PERIOD), true));
+                                self.dirty = true;
+                            }
+                        } else {
+                            // 没抬到位：卡片落回休息位置。
+                            self.card_spring = Some((Spring::new(now, -lift, 0.0, CARD_PERIOD), false));
+                            self.dirty = true;
+                        }
                     }
                 }
                 Drag::Scroll { .. } if self.pull != 0.0 => {
@@ -242,7 +324,10 @@ impl App {
                         _ => self.settle_fold(now),
                     }
                 }
-                Drag::Edge { armed: true, .. } => fx.extend(self.back(now)),
+                Drag::Edge { armed: true, .. } => {
+                    fx.extend(self.back(now));
+                }
+                // 状态栏点一下什么也不做：控制中心只从下拉进。
                 Drag::Edge { start, from_left, x, cy, .. } => {
                     // Short of going back, the cue sinks back into the edge.
                     let travel = if from_left { x - start } else { start - x };
@@ -402,6 +487,24 @@ impl App {
                 self.button = Some((key, Press::Spent));
                 self.act(Action::Back, at)
             }
+            Key::Home => {
+                self.button = Some((key, Press::Spent));
+                self.home(now)
+            }
+            // With the keys working the page, the light is on a control and
+            // the menu key works it, as the power key does. With nothing
+            // lit, the power key's meaning is the panel going off, which a
+            // menu press should not do: it goes back instead.
+            Key::Menu => {
+                self.button = Some((key, Press::Spent));
+                match self.keys.then(|| self.lit()).flatten() {
+                    Some(spot) => {
+                        self.button = Some((key, Press::Power { spot, at }));
+                        Vec::new()
+                    }
+                    None => self.act(Action::Back, at),
+                }
+            }
             Key::VolumeUp | Key::VolumeDown => {
                 let down = key == Key::VolumeDown;
                 self.button = Some((key, Press::Volume { down, next: at + REPEAT_DELAY_MS }));
@@ -510,6 +613,76 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use crate::color::over;
+
+    #[test]
+    fn the_shade_follows_a_finger_down_from_any_page_and_back_up() {
+        let (f, i) = (fonts(), info());
+        let screens = [
+            Screen::Home,
+            Screen::Settings,
+            Screen::Mount,
+            Screen::Reboot,
+            Screen::Wipe,
+            Screen::Backup,
+            Screen::Restore,
+            Screen::About,
+            Screen::Advanced,
+            Screen::Slot,
+            Screen::Install,
+            Screen::Files,
+        ];
+        for screen in screens {
+            let mut app = App::new(screen, W, H, PPD);
+            let mut c = Canvas::new(W, H);
+            app.compose(&mut c, &f, &i, "12:00", 0);
+            // 从状态栏把控制中心拉下来，跟着手指一帧帧画。
+            app.touch(Touch::Down(W as f32 / 2.0, 30.0), &f, 100);
+            app.compose(&mut c, &f, &i, "12:00", 110);
+            for (at, y) in [(120, 200.0), (140, 600.0), (160, 1100.0)] {
+                app.touch(Touch::Move(W as f32 / 2.0, y), &f, at);
+                app.compose(&mut c, &f, &i, "12:00", at);
+            }
+            app.touch(Touch::Up, &f, 200);
+            app.compose(&mut c, &f, &i, "12:00", 300);
+            app.compose(&mut c, &f, &i, "12:00", 1000);
+            assert_eq!(app.screen(), Screen::Controls, "{screen:?} opened the control centre");
+            // 点面板下面的阴影空白处，控制中心收回去。
+            app.touch(Touch::Down(W as f32 / 2.0, H as f32 * 0.85), &f, 2000);
+            app.touch(Touch::Up, &f, 2100);
+            app.compose(&mut c, &f, &i, "12:00", 2200);
+            app.tick(3000);
+            assert_eq!(app.screen(), Screen::Home, "{screen:?} closes back to home");
+            // 再开一次，从面板往上划收回去。
+            app.touch(Touch::Down(W as f32 / 2.0, 30.0), &f, 4000);
+            app.touch(Touch::Move(W as f32 / 2.0, 600.0), &f, 4100);
+            app.touch(Touch::Up, &f, 4200);
+            app.compose(&mut c, &f, &i, "12:00", 4300);
+            app.touch(Touch::Down(W as f32 / 2.0, H as f32 * 0.4), &f, 5000);
+            app.touch(Touch::Move(W as f32 / 2.0, H as f32 * 0.1), &f, 5100);
+            app.compose(&mut c, &f, &i, "12:00", 5150);
+            app.touch(Touch::Up, &f, 5200);
+            app.compose(&mut c, &f, &i, "12:00", 5300);
+            app.tick(6000);
+            assert_eq!(app.screen(), Screen::Home, "{screen:?} closes back to home");
+        }
+    }
+
+    #[test]
+    fn the_control_centre_buttons_answer_where_the_pull_down_hot_zone_is() {
+        // 控制中心的圆钮和亮度条画在卡片上半部，正落在二级页共用的
+        // 下拉热区里（y < content_top - 8dp）。下拉热区必须放过控制中心
+        // 自己，否则点任何按钮都会被当成「再往下拉」吞掉。
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Controls, W, H, PPD);
+        let before = app.state.vibrate;
+        // 振动圆钮的中心确实落在下拉热区里——这正是 bug 的触发位置。
+        let (x, y) = spot(&mut app, &f, &i, Action::Toggle(Switch::Vibrate));
+        assert!(y < app.theme().m.content_top - app.theme().m.dp(8.0), "the toggle sits inside the pull-down zone");
+        let mut c = Canvas::new(W, H);
+        app.compose(&mut c, &f, &i, "12:00", 0);
+        tap_at(&mut app, &f, &i, Action::Toggle(Switch::Vibrate), 1000);
+        assert_ne!(app.state.vibrate, before, "tapping the round toggle works it");
+    }
 
     #[test]
     fn a_row_held_darkens_behind_its_words_a_moment_after_the_finger_lands() {

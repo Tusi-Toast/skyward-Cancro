@@ -292,6 +292,28 @@ impl Canvas {
         }
     }
 
+    /// Lay a straight-alpha RGBA image, `w` by `h` pixels with four bytes
+    /// per pixel in row order, over this canvas at (`x`, `y`). Pixels outside
+    /// the canvas, or alpha-zero pixels, are left alone. This is how the
+    /// About page shows a device owner's own picture.
+    pub fn blend_rgba(&mut self, x: i32, y: i32, w: u32, h: u32, rgba: &[u8]) {
+        let need = w as usize * h as usize * 4;
+        if rgba.len() < need {
+            return;
+        }
+        for row in 0..h as i32 {
+            for col in 0..w as i32 {
+                let (px_x, px_y) = (x + col, y + row);
+                let Some(dst) = self.px(px_x, px_y) else { continue };
+                let src = &rgba[(row as usize * w as usize + col as usize) * 4..][..4];
+                let color = Rgba { r: src[0], g: src[1], b: src[2], a: src[3] };
+                if color.a != 0 {
+                    crate::color::blend_over(dst.try_into().expect("a pixel is four bytes"), color, 1.0);
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self, color: Rgba) {
         for px in self.data.as_chunks_mut::<4>().0 {
             *px = [color.r, color.g, color.b, color.a];
@@ -507,6 +529,52 @@ impl Canvas {
         }
     }
 
+    /// Dim the rows from `top` down to the bottom of the canvas, `keep`
+    /// being how much of the light is left (255 = none, 0 = black).
+    pub fn dim_below(&mut self, top: i32, keep: u32) {
+        let row = self.w as usize * 4;
+        let from = top.clamp(0, self.h as i32) as usize;
+        for line in self.data[from * row..].as_chunks_mut::<4>().0 {
+            *line = darken(*line, keep);
+        }
+    }
+
+    /// A shade sliding down over the page: show only its first `rows` rows,
+    /// pinned to the top of this canvas, as a notification shade opens.
+    pub fn shade_at(&mut self, shade: &Canvas, rows: i32) {
+        assert!((shade.w, shade.h) == (self.w, self.h) && self.whole() && shade.whole(), "the shade is one screen");
+        let rows = rows.clamp(0, self.h as i32) as usize;
+        let row = self.w as usize * 4;
+        self.data[..rows * row].copy_from_slice(&shade.data[..rows * row]);
+    }
+
+    /// A shade sliding down over the page: `front` starts with its top at
+    /// `y` (negative above the screen) and comes to rest at zero. The page
+    /// behind it is darkened, and nothing shows above the shade.
+    pub fn slide_down(&mut self, front: &Canvas, behind: &Canvas, y: i32, dim: f32) {
+        assert!((front.w, front.h) == (self.w, self.h) && (behind.w, behind.h) == (self.w, self.h), "the pages are one size");
+        assert!(self.whole() && front.whole() && behind.whole(), "pages slide whole");
+        let (w, h) = (self.w as i32, self.h as i32);
+        let y = y.clamp(-h, 0);
+        let keep = ((1.0 - dim.clamp(0.0, 1.0)) * 256.0).round() as u32;
+        let row = w as usize * 4;
+        for sy in 0..h {
+            let dst = sy as usize * row..(sy + 1) as usize * row;
+            // 前页的行号：它顶边在 y，y 为负时整页还在屏幕上方。
+            let fy = sy - y;
+            if fy < 0 || fy >= h {
+                // 这一行前页还没到（或已经过去），只看见后面的页面。
+                let src = sy as usize * row..(sy + 1) as usize * row;
+                for (d, s) in self.data[dst].as_chunks_mut::<4>().0.iter_mut().zip(behind.data[src].as_chunks::<4>().0) {
+                    *d = darken(*s, keep);
+                }
+            } else {
+                let src = fy as usize * row..(fy + 1) as usize * row;
+                self.data[dst].copy_from_slice(&front.data[src]);
+            }
+        }
+    }
+
     /// A copy of the `w` × `h` pixels from (`x`, `y`), which lie in the rows
     /// this canvas holds.
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Canvas {
@@ -555,7 +623,14 @@ impl Canvas {
             return;
         }
         let held = src.held();
-        assert!(held.start as i32 <= from + first && from + last <= held.end as i32, "the rows put are held");
+        assert!(
+            held.start as i32 <= from + first && from + last <= held.end as i32,
+            "the rows put are held: from={from} to={to} y={y} asked {from_first}..{from_last} src {}x{} held {held:?}",
+            src.w,
+            src.h,
+            from_first = from + first,
+            from_last = from + last
+        );
         assert_eq!(src.cols(), 0..src.w, "the rows put are held whole");
         let row = self.w as usize * 4;
         let (dst, at) = ((y + first) as usize * row, src.at(0, from + first));

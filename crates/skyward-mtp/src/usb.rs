@@ -11,7 +11,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
+use std::thread;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -32,15 +35,14 @@ const CHUNK: usize = 1 << 20;
 const COMMAND_MAX: usize = 512;
 
 // From linux/usb/functionfs.h and linux/usb/ch9.h.
-const DESCRIPTORS_MAGIC_V2: u32 = 3;
+/// The first layout of the descriptors, which this phone's 3.4 kernel
+/// reads: magic, length, the two counts, then the two sets one after the
+/// other. The later layout (magic 3, with flags, super speed and a Windows
+/// id) is refused outright — the write comes back EINVAL.
+const DESCRIPTORS_MAGIC: u32 = 1;
 const STRINGS_MAGIC: u32 = 2;
-const HAS_FS_DESC: u32 = 1;
-const HAS_HS_DESC: u32 = 2;
-const HAS_SS_DESC: u32 = 4;
-const HAS_MS_OS_DESC: u32 = 8;
 const DT_INTERFACE: u8 = 4;
 const DT_ENDPOINT: u8 = 5;
-const DT_SS_ENDPOINT_COMP: u8 = 0x30;
 const DIR_IN: u8 = 0x80;
 const XFER_BULK: u8 = 2;
 const XFER_INT: u8 = 3;
@@ -69,11 +71,6 @@ const ENDPOINT_REVMAP: libc::c_ulong = 0x6781;
 /// FUNCTIONFS_ENDPOINT_DESC: the descriptor an endpoint runs with now, at
 /// the speed the computer connected at; nine bytes with the audio fields.
 const ENDPOINT_DESC: libc::c_ulong = 0x8009_6782;
-
-// From linux/aio_abi.h.
-const IOCB_CMD_PREAD: u16 = 0;
-const IOCB_CMD_PWRITE: u16 = 1;
-const IOCB_FLAG_RESFD: u32 = 1;
 
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
@@ -121,64 +118,16 @@ struct Function {
 
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
-struct SsFunction {
-    interface: InterfaceDesc,
-    sink: EndpointDesc,
-    sink_comp: SsCompanionDesc,
-    source: EndpointDesc,
-    source_comp: SsCompanionDesc,
-    event: EndpointDesc,
-    event_comp: SsCompanionDesc,
-}
-
-/// usb_os_desc_header; `count` is bCount and its reserved byte.
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct OsDescHeader {
-    interface: u8,
-    length: U32,
-    bcd_version: U16,
-    index: U16,
-    count: U16,
-}
-
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct ExtCompatDesc {
-    first_interface_number: u8,
-    reserved1: u8,
-    compatible_id: [u8; 8],
-    sub_compatible_id: [u8; 8],
-    reserved2: [u8; 6],
-}
-
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
 struct Descriptors {
     magic: U32,
     length: U32,
-    flags: U32,
     fs_count: U32,
     hs_count: U32,
-    ss_count: U32,
-    os_count: U32,
     fs: Function,
     hs: Function,
-    ss: SsFunction,
-    compat_header: OsDescHeader,
-    compat: ExtCompatDesc,
 }
 
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct Strings {
-    magic: U32,
-    length: U32,
-    str_count: U32,
-    lang_count: U32,
-    lang: U16,
-    interface: [u8; 4],
-}
+const _: () = assert!(size_of::<Descriptors>() == 76);
 
 /// usb_functionfs_event: the setup packet, then the event's type.
 #[derive(FromBytes, KnownLayout, Immutable)]
@@ -193,9 +142,6 @@ struct Event {
     pad: [u8; 3],
 }
 
-// The sizes the kernel's own definitions come to.
-const _: () = assert!(size_of::<Descriptors>() == 171);
-const _: () = assert!(size_of::<Strings>() == 22);
 const _: () = assert!(size_of::<Event>() == 12);
 
 fn endpoint(address: u8, attributes: u8, max_packet_size: u16, interval: u8) -> EndpointDesc {
@@ -225,41 +171,30 @@ fn function(max_packet_size: u16) -> Function {
     }
 }
 
-fn companion(max_burst: u8, bytes_per_interval: u16) -> SsCompanionDesc {
-    SsCompanionDesc { length: 6, descriptor_type: DT_SS_ENDPOINT_COMP, max_burst, attributes: 0, bytes_per_interval: U16::new(bytes_per_interval) }
-}
-
 fn descriptors() -> Descriptors {
     Descriptors {
-        magic: U32::new(DESCRIPTORS_MAGIC_V2),
+        magic: U32::new(DESCRIPTORS_MAGIC),
         length: U32::new(size_of::<Descriptors>() as u32),
-        flags: U32::new(HAS_FS_DESC | HAS_HS_DESC | HAS_SS_DESC | HAS_MS_OS_DESC),
         fs_count: U32::new(4),
         hs_count: U32::new(4),
-        ss_count: U32::new(7),
-        os_count: U32::new(1),
         fs: function(64),
         hs: function(512),
-        ss: SsFunction {
-            interface: interface(),
-            sink: endpoint(1 | DIR_IN, XFER_BULK, 1024, 0),
-            sink_comp: companion(6, 0),
-            source: endpoint(2, XFER_BULK, 1024, 0),
-            source_comp: companion(6, 0),
-            event: endpoint(3 | DIR_IN, XFER_INT, EVENT_PACKET, EVENT_INTERVAL),
-            event_comp: companion(0, EVENT_PACKET),
-        },
-        compat_header: OsDescHeader {
-            interface: 1,
-            length: U32::new((size_of::<OsDescHeader>() + size_of::<ExtCompatDesc>()) as u32),
-            bcd_version: U16::new(1),
-            index: U16::new(4),
-            count: U16::new(1),
-        },
-        // Windows finds its MTP driver by this.
-        compat: ExtCompatDesc { first_interface_number: 0, reserved1: 1, compatible_id: *b"MTP\0\0\0\0\0", sub_compatible_id: [0; 8], reserved2: [0; 6] },
     }
 }
+
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Strings {
+    magic: U32,
+    length: U32,
+    str_count: U32,
+    lang_count: U32,
+    lang: U16,
+    interface: [u8; 4],
+}
+
+const _: () = assert!(size_of::<Strings>() == 22);
 
 fn strings() -> Strings {
     Strings {
@@ -272,60 +207,37 @@ fn strings() -> Strings {
     }
 }
 
-/// struct iocb, laid out little-endian.
-#[derive(Debug, Default)]
-#[repr(C)]
-struct Iocb {
-    data: u64,
-    key: u32,
-    rw_flags: i32,
-    opcode: u16,
-    reqprio: i16,
-    fildes: u32,
-    buf: u64,
-    nbytes: u64,
-    offset: i64,
-    reserved2: u64,
-    flags: u32,
-    resfd: u32,
-}
-
-/// struct io_event.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-struct IoEvent {
-    data: u64,
-    obj: u64,
-    res: i64,
-    res2: i64,
-}
-
-const _: () = assert!(size_of::<Iocb>() == 64);
-const _: () = assert!(size_of::<IoEvent>() == 32);
-
-/// The kernel's asynchronous I/O: requests on the endpoints that end on
-/// their own time, each end told through an eventfd.
+/// Moving bytes on the endpoints. This phone's kernel has no asynchronous
+/// I/O for its FunctionFS endpoints — its files offer only plain read and
+/// write, and an aio request comes back EINVAL — so each request runs on a
+/// thread of its own, polling the endpoint in short turns so that a cancel
+/// or the phone stopping ends it, and the end is told through an eventfd
+/// the waiting side polls, as the kernel's own would be.
 struct Aio {
-    ctx: libc::c_ulong,
     done: OwnedFd,
     /// The requests in flight, by the key their ends come back with.
-    flying: HashMap<u64, Box<Iocb>>,
+    flying: HashMap<u64, Flight>,
+    results: Arc<Mutex<Vec<(u64, i64)>>>,
     next: u64,
+}
+
+struct Flight {
+    cancel: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Aio {
     fn new() -> io::Result<Aio> {
-        let mut ctx: libc::c_ulong = 0;
-        if unsafe { libc::syscall(libc::SYS_io_setup, 16, &mut ctx) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
-            let e = io::Error::last_os_error();
-            unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
-            return Err(e);
+            return Err(io::Error::last_os_error());
         }
-        Ok(Aio { ctx, done: unsafe { OwnedFd::from_raw_fd(fd) }, flying: HashMap::new(), next: 1 })
+        Ok(Aio {
+            done: unsafe { OwnedFd::from_raw_fd(fd) },
+            flying: HashMap::new(),
+            results: Arc::new(Mutex::new(Vec::new())),
+            next: 1,
+        })
     }
 
     /// Start moving `len` bytes at `buf` over `fd`; the key its end comes
@@ -336,22 +248,30 @@ impl Aio {
     unsafe fn submit(&mut self, fd: RawFd, buf: *mut u8, len: usize, write: bool) -> io::Result<u64> {
         let key = self.next;
         self.next += 1;
-        let mut iocb = Box::new(Iocb {
-            data: key,
-            opcode: if write { IOCB_CMD_PWRITE } else { IOCB_CMD_PREAD },
-            fildes: fd as u32,
-            buf: buf as u64,
-            nbytes: len as u64,
-            flags: IOCB_FLAG_RESFD,
-            resfd: self.done.as_raw_fd() as u32,
-            ..Iocb::default()
-        });
-        let mut list = [&mut *iocb as *mut Iocb];
-        if unsafe { libc::syscall(libc::SYS_io_submit, self.ctx, 1, list.as_mut_ptr()) } != 1 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ours = cancel.clone();
+        let results = self.results.clone();
+        let done = self.done.try_clone()?;
+        let endpoint = self.done_fd(fd)?;
+        let at = buf as usize;
+        let thread = thread::Builder::new().name("mtp-io".into()).spawn(move || {
+            let fd = endpoint.as_raw_fd();
+            let res = move_bytes(fd, at, len, write, &ours);
+            results.lock().unwrap_or_else(|e| e.into_inner()).push((key, res));
+            let one = 1u64;
+            unsafe { libc::write(done.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        })?;
+        self.flying.insert(key, Flight { cancel, thread: Some(thread) });
+        Ok(key)
+    }
+
+    /// A copy of `fd` for the request's thread, closed with it.
+    fn done_fd(&self, fd: RawFd) -> io::Result<OwnedFd> {
+        let copy = unsafe { libc::dup(fd) };
+        if copy < 0 {
             return Err(io::Error::last_os_error());
         }
-        self.flying.insert(key, iocb);
-        Ok(key)
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
     }
 
     /// The requests that ended since last asked: each key and its result,
@@ -360,41 +280,78 @@ impl Aio {
         let mut count = 0u64;
         unsafe { libc::read(self.done.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
         let mut out = Vec::new();
-        let mut events = [IoEvent::default(); 16];
-        loop {
-            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            let n = unsafe { libc::syscall(libc::SYS_io_getevents, self.ctx, 0, events.len(), events.as_mut_ptr(), &zero) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
+        let ended: Vec<(u64, i64)> = self.results.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for (key, res) in ended {
+            if let Some(mut flight) = self.flying.remove(&key)
+                && let Some(thread) = flight.thread.take()
+            {
+                let _ = thread.join();
             }
-            for ev in &events[..n as usize] {
-                self.flying.remove(&ev.data);
-                out.push((ev.data, ev.res));
-            }
-            if (n as usize) < events.len() {
-                return Ok(out);
-            }
+            out.push((key, res));
         }
+        Ok(out)
     }
 
     /// Ask the request to end at once; its end comes as any other's does.
     fn cancel(&mut self, key: u64) {
-        let Some(iocb) = self.flying.get_mut(&key) else { return };
-        let mut result = IoEvent::default();
-        // The kernel answers that cancelling is under way; a request that
-        // ended meanwhile is not found, and its end is on the way already.
-        unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut **iocb as *mut Iocb, &mut result) };
+        if let Some(flight) = self.flying.get(&key) {
+            flight.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 impl Drop for Aio {
-    /// Waits for every request still in flight.
+    /// Waits for every request still in flight, each told to stop.
     fn drop(&mut self) {
-        unsafe { libc::syscall(libc::SYS_io_destroy, self.ctx) };
+        for flight in self.flying.values() {
+            flight.cancel.store(true, Ordering::Relaxed);
+        }
+        for (_, mut flight) in self.flying.drain() {
+            if let Some(thread) = flight.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// Move up to `len` bytes at `at` over `fd`, in turns of fifty milliseconds
+/// so that `cancel` ends it: how many moved, or an error number below zero.
+fn move_bytes(fd: RawFd, at: usize, len: usize, write: bool, cancel: &AtomicBool) -> i64 {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return -i64::from(libc::ECANCELED);
+        }
+        let mut pollfd = [libc::pollfd { fd, events: if write { libc::POLLOUT } else { libc::POLLIN }, revents: 0 }];
+        let ready = unsafe { libc::poll(pollfd.as_mut_ptr(), 1, 50) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return -i64::from(e.raw_os_error().unwrap_or(libc::EIO));
+        }
+        if ready == 0 {
+            continue;
+        }
+        if pollfd[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            // The function went away under the request.
+            return -i64::from(libc::ESHUTDOWN);
+        }
+        let moved = unsafe {
+            if write {
+                libc::write(fd, at as *const libc::c_void, len)
+            } else {
+                libc::read(fd, at as *mut libc::c_void, len)
+            }
+        };
+        if moved < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return -i64::from(e.raw_os_error().unwrap_or(libc::EIO));
+        }
+        return moved as i64;
     }
 }
 
@@ -549,6 +506,17 @@ impl Port {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("a control event of {n} bytes")));
         }
         let ev = Event::read_from_bytes(&buf).expect("the buffer is one event");
+        // 现场只有这一条能让「电脑到底有没有跟我们说话」看得见：adb 一被
+        // 文件传输顶掉，内核日志就只能事后从 dmesg 里翻。
+        note(&format!(
+            "control event kind {} request {:#04x} type {:#04x} value {} index {} length {}",
+            ev.kind,
+            ev.request,
+            ev.request_type,
+            ev.value.get(),
+            ev.index.get(),
+            ev.length.get()
+        ));
         Ok(match ev.kind {
             ENABLE => {
                 self.enabled = true;

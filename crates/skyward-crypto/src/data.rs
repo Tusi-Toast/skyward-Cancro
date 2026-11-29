@@ -166,6 +166,9 @@ fn show_owner_storage() -> Result<()> {
     if mount::is_mount_point(at)? {
         return Ok(());
     }
+    // Older ramdisks (cancro's generation) have no /sdcard directory for
+    // the bind mount, so make it before bind(2) is asked to use it.
+    std::fs::create_dir_all(at).with_context(|| format!("make {SDCARD}"))?;
     mount::bind(&Path::new(SHARED_STORAGE).join(OWNER.to_string()), at)
 }
 

@@ -49,6 +49,14 @@ pub struct State {
     /// How far the swipe-to-confirm knob is dragged, 0 to 1.
     pub confirm: f32,
     pub install: Install,
+    /// What the file chosen in a place is to be installed as, which the
+    /// one-click rows set and the file chosen spends.
+    pub install_as: InstallAs,
+    /// Consecutive taps on the About page's portrait; the fifth opens the
+    /// hidden rainbow cat.
+    pub avatar_taps: u8,
+    /// Which frame of the rainbow cat's little film is on screen.
+    pub nyan_frame: usize,
     /// Where the package being installed comes from.
     pub source: Source,
     /// The name of the file being installed, when it is one on the phone.
@@ -218,6 +226,9 @@ impl Default for State {
             pattern: Vec::new(),
             confirm: 0.0,
             install: Install::Idle,
+            install_as: InstallAs::Update,
+            avatar_taps: 0,
+            nyan_frame: 0,
             source: Source::Computer,
             package_name: None,
             script_output: Vec::new(),

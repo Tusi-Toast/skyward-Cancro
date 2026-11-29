@@ -1,7 +1,8 @@
 use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
-    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, InstallAs, JobEnd, Keys, Pick, Place,
+    Region, Rows, Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive,
+    UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
@@ -16,9 +17,15 @@ use crate::search;
 use crate::term::{self, Term};
 use crate::texts;
 use crate::theme::Theme;
+
+/// When this build was made. Kept as a plain source constant: cargo's env
+/// injection into option_env! / build scripts proved unreliable here, while
+/// a literal in the source is always compiled into the image. Update this
+/// by hand whenever a new image is built.
+const BUILD_TIME: &str = "2026-11-29 19:47";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
-use skyward_info::{DeviceInfo, VERSION};
+use skyward_info::{Charge, DeviceInfo, VERSION};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
@@ -59,11 +66,93 @@ pub struct Band {
     pub cols: (u32, u32),
 }
 
+/// The control centre: a card floating over the page behind it, as the
+/// phone's own quick settings card — its corners all round, a margin down
+/// either side, and the page showing, dimmed, around it. The canvas is the
+/// card's own height; what the card does not cover is transparent, so the
+/// page behind shows through when the card is laid over it.
+pub fn controls(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let mut out = Vec::new();
+    let (card_x, pad) = (m.margin, m.dp(18.0));
+    let card_w = m.w as f32 - card_x * 2.0;
+    // 卡片顶到屏幕最上面一点，状态栏坐在卡片上——不留一条露底的缝。
+    let top = m.dp(6.0);
+    let r = m.dp(29.0);
+    let inner_w = card_w - pad * 2.0;
+
+    // The round toggles: vibration, the theme, and the ways off the page.
+    // 文件传输等 MTP 修好了再放回来：现在一切换就把 USB 占住，点完还卡。
+    let circles = [
+        (Icon::Vibrate, l.pick(texts::settings::TOUCH_VIBRATION), Action::Toggle(Switch::Vibrate), s.vibrate),
+        (Icon::Moon, l.pick(if s.dark { texts::settings::LIGHT_MODE } else { texts::settings::DARK_MODE }), Action::Theme { dark: !s.dark }, s.dark),
+        (Icon::Lock, l.among("熄屏", "熄屏", "Screen off"), Action::Sleep, false),
+        (Icon::Power, l.pick(texts::reboot::TO), Action::Open(Screen::Reboot), false),
+    ];
+    let cy = m.status_cy + m.dp(16.0) + r;
+    let label_y = cy + r + m.dp(16.0);
+
+    // 亮度：卡片里再嵌一块浅一点的圆角块，像系统那样。
+    let bright_top = label_y + m.dp(20.0);
+    let bright_h = m.dp(96.0);
+    let track = Rect::new(card_x + pad + m.dp(22.0), bright_top + m.dp(56.0), inner_w - m.dp(44.0), m.slider_h);
+    // 下缘的小横条：提示这里能往上划收起。
+    let grip_y = bright_top + bright_h + m.dp(14.0);
+    let bottom = grip_y + m.dp(18.0);
+
+    let mut c = Canvas::new(m.w, bottom.ceil() as u32);
+    // 卡片本体，先于内容画。毛玻璃：底下主页已模糊成光斑，这里叠一层
+    // 半透明的主题色，让模糊的光斑透出来。浅色用白、深色用深灰，都半
+    // 透明，于是卡片是一片柔和的玻璃，而不是一块死板的白/灰。
+    let body = t.pal.card;
+    let shade = if t.dark {
+        Rgba { a: 190, ..body }
+    } else {
+        Rgba { a: 190, ..body }
+    };
+    c.fill_round_rect(card_x, top, card_w, bottom - top, m.dp(30.0), shade);
+    for (k, (icon, label, action, lit)) in circles.iter().enumerate() {
+        let cx0 = card_x + pad + inner_w * ((k as f32 + 0.5) / 4.0);
+        let (tile, ink) = if *lit { (t.pal.accent, Rgba::rgb(255, 255, 255)) } else { (t.pal.bg, t.pal.text) };
+        c.fill_circle(cx0, cy, r, tile);
+        icons::glyph(&mut c, icon.clone(), cx0, cy, m.dp(32.0), ink);
+        c.text_center(&f.body, label, cx0, label_y, m.sub_px, t.pal.subtitle);
+        out.push(Hit { rect: Rect::new(cx0 - r, cy - r, r * 2.0, r * 2.0), action: action.clone() });
+    }
+    // 亮度块比卡片面再亮一点，嵌在卡片里：浅色是更实的白，深色是更亮
+    // 的灰，都压在模糊背景上形成第二层玻璃。
+    let inner = if t.dark {
+        Rgba::rgb(70, 70, 70).with_alpha(200)
+    } else {
+        Rgba::rgb(255, 255, 255).with_alpha(210)
+    };
+    c.fill_round_rect(card_x + pad, bright_top, inner_w, bright_h, m.dp(22.0), inner);
+    // 太阳图标 + 亮度，和设置页那块一样。
+    let (scx, lcy) = (card_x + pad + m.dp(30.0), bright_top + m.dp(30.0));
+    c.fill_circle(scx, lcy, m.dp(5.7), t.pal.mono_icon);
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (ux, uy) = (a.cos(), a.sin());
+        c.line(scx + ux * m.dp(8.3), lcy + uy * m.dp(8.3), scx + ux * m.dp(8.9), lcy + uy * m.dp(8.9), m.dp(2.0), t.pal.mono_icon);
+    }
+    c.text_vc(&f.heading, l.pick(texts::settings::BRIGHTNESS), card_x + pad + m.dp(55.0), lcy, m.account_title_px, t.pal.info, None);
+    widgets::slider(&mut c, t, track.x, track.y, track.w, s.brightness);
+    out.push(Hit { rect: track, action: Action::Slider(Slider::Brightness) });
+    let grip_w = m.dp(40.0);
+    c.fill_round_rect((m.w as f32 - grip_w) / 2.0, grip_y, grip_w, m.dp(4.5), m.dp(2.25), t.pal.subtitle);
+    let mut frame = Frame::new(t, c, out, l.pick(texts::page::CONTROLS), top);
+    frame.back = false;
+    frame.header = false;
+    frame
+}
+
 pub fn render(screen: Screen, cx: &Ctx) -> Frame {
     match screen {
         Screen::Decrypt => decrypt(cx),
         Screen::Home => home(cx),
         Screen::Settings => settings(cx),
+        Screen::Controls => controls(cx),
         Screen::Reboot => reboot(cx),
         Screen::Wipe => wipe(cx),
         Screen::Mount => mount(cx),
@@ -71,6 +160,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Choose(place) => choose(cx, place),
         Screen::Installing => installing(cx),
         Screen::About => about(cx),
+        Screen::Nyan => nyan(cx),
         Screen::Specs => specs(cx),
         Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
@@ -109,6 +199,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanPassword => wlan_password(cx),
         Screen::WlanNetwork => wlan_network(cx),
         Screen::WlanAdd => wlan_add(cx),
+        Screen::ExpandSystem => expand_system(cx),
     }
 }
 
@@ -137,6 +228,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::SwitchSystem => (confirm::SWITCH_AND_REBOOT, false),
         Confirm::RemoveSystem => (confirm::REMOVE, true),
         Confirm::InstallSystem => (confirm::INSTALL, false),
+        Confirm::ExpandSystem => (confirm::EXPAND_SYSTEM, true),
     };
     (s.lang.pick(label), danger)
 }
@@ -203,9 +295,13 @@ pub fn home(cx: &Ctx) -> Frame {
     let fold = Fold { bar, hint: l.pick(texts::search::HINT), span: cards_top - bar.y };
     out.push(Hit { rect: bar, action: Action::Open(Screen::Search) });
 
-    let sub = match &i.os_version {
-        Some(v) => format!("{} · {v}", i.codename),
-        None => i.codename.clone(),
+    // 一整行写完：代号 · ROM 版本串。build.prop 里没有单独的产品名属性，
+    // 这台机的 ROM 串就连版本号一起写，字放不下时卡片自己收小字号。
+    let sub = match (&i.os_version, i.product.as_deref()) {
+        (Some(v), Some(p)) => format!("{} · {} {}", i.codename, p, v),
+        (Some(v), None) => format!("{} · {}", i.codename, v),
+        (None, Some(p)) => format!("{} · {}", i.codename, p),
+        (None, None) => i.codename.clone(),
     };
     // Under the phone's name the card holds only what asks for something to
     // be done: a battery too low to install on, an update waiting to merge,
@@ -237,10 +333,36 @@ pub fn home(cx: &Ctx) -> Frame {
         rows.push(Row::new(l.pick(texts::systems::SECOND_FAILED)).icon(RED, Icon::Systems).subtitle(why).trail(Trail::Arrow));
         opens.push(Some(Action::Open(Screen::Systems)));
     }
-    let card = widgets::device_card(&mut c, t, f, y, &i.model, &sub, &rows);
+    // 机型卡只画机型一行；状态条紧跟在它下面，之后才是更新状态等提示。
+    let card = widgets::device_card(&mut c, t, f, y, &i.model, &sub, &[]);
     out.push(Hit { rect: card.rows[0], action: Action::Open(Screen::About) });
-    out.extend(card.rows[1..].iter().zip(&opens).filter_map(|(&rect, open)| open.map(|action| Hit { rect, action })));
     y = card.bottom + t.m.card_gap;
+    // Where the phone stands, right under its card: the slot it starts
+    // from, how its data partition stands, the room left in it, and how
+    // the battery is being fed — a value over a label each.
+    let charged = i.battery.as_ref().map(|b| (format!("{}%", b.level), match b.charge {
+        Charge::Charging => l.pick(texts::battery::CHARGING),
+        Charge::Full => l.pick(texts::battery::FULL),
+        Charge::Unknown => l.pick(texts::battery::UNKNOWN),
+        Charge::Discharging | Charge::NotCharging => l.pick(texts::battery::NOT_CHARGING),
+    }));
+    let stats = [
+        // Mi 3 / Mi 4 当年没有 A/B 槽位：直接写个"无"。
+        (i.slot.map(|s| s.letter().to_string()).unwrap_or_else(|| l.among("无".into(), "無".into(), "None".into())), l.pick(texts::slot::CURRENT)),
+        (fmt::data(l, &cx.state.data).to_string(), l.pick(texts::specs::DATA_PARTITION)),
+        (i.storage.free.or_else(skyward_info::data_free_now).map(fmt::gb).unwrap_or_else(|| "—".into()), l.pick(texts::specs::FREE_SPACE)),
+        (
+            charged.as_ref().map(|(v, _)| v.clone()).unwrap_or_else(|| "—".into()),
+            charged.as_ref().map(|(_, label)| *label).unwrap_or_else(|| l.pick(texts::battery::NOT_CHARGING)),
+        ),
+    ];
+    y = widgets::stats(&mut c, t, f, y, &stats) + t.m.card_gap;
+    // 更新状态和系统提示排在其后，各自回应自己的触摸。
+    if !rows.is_empty() {
+        let notice = widgets::list(&mut c, t, f, y, &rows);
+        out.extend(notice.rows.iter().zip(&opens).filter_map(|(&rect, open)| open.map(|action| Hit { rect, action })));
+        y = notice.bottom + t.m.card_gap;
+    }
     // On a phone whose WLAN the recovery brings up, the WLAN comes first
     // under the device, as on the stock settings home; with it, where the
     // phone can hold a second system, the two systems.
@@ -355,11 +477,10 @@ pub fn settings(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
-    y = widgets::section(&mut c, t, f, general.bottom, "USB");
-    let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))]);
-    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
-    y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
-    y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::DEBUGGING));
+    // 文件传输（内核 f_mtp）开机即自动开启，整卷共享给电脑，不再要开关：
+    // v125 起设置页去掉「U 盘模式」行及其脚注（旧 prefs 里的
+    // file_transfer 键仍能读回，动作路径保留仅不再有入口）。
+    y = widgets::section(&mut c, t, f, general.bottom, l.pick(texts::settings::DEBUGGING));
     let debug = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)]);
     out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
     y = widgets::section(&mut c, t, f, debug.bottom, l.pick(texts::settings::ABOUT));
@@ -409,63 +530,74 @@ pub fn screen_off(cx: &Ctx) -> Frame {
     Frame::new(t, c, hits(&times.rows, &picks), l.pick(texts::page::SCREEN_TIMEOUT), top)
 }
 
-/// Mount manager: the slot's partitions, each with a switch to mount it
-/// read-only or unmount it; one that programs are using says which, and
-/// stays.
+/// Mi 3 / Mi 4（cancro）出厂就有的分区表：eMMC 上按名字写死的 28 个
+/// 分区，没有动态分区，也没有 A/B 槽位。（名字、块设备号、大小 KiB。）
+const CANCRO_PARTITIONS: &[(&str, u32, u64)] = &[
+    ("sbl1", 1, 2031),
+    ("rpm", 2, 1024),
+    ("tz", 3, 1024),
+    ("DDR", 4, 1024),
+    ("ssd", 5, 1024),
+    ("dbi", 6, 1024),
+    ("aboot", 7, 4096),
+    ("bk1", 8, 5120),
+    ("misc", 9, 4096),
+    ("logo", 10, 8192),
+    ("bk2", 11, 36864),
+    ("modemst1", 12, 1536),
+    ("modemst2", 13, 1536),
+    ("fsc", 14, 1),
+    ("bk3", 15, 62463),
+    ("fsg", 16, 1536),
+    ("bk4", 17, 31232),
+    ("bk5", 18, 32768),
+    ("boot", 19, 16384),
+    ("boot1", 20, 16384),
+    ("recovery", 21, 16384),
+    ("persist", 22, 16384),
+    ("modem", 23, 65536),
+    ("modem1", 24, 65536),
+    ("system", 25, 655360),
+    ("system1", 26, 655360),
+    ("cache", 27, 393216),
+    ("userdata", 28, 13291503),
+];
+
+/// The mount page, as the partition table of the model: cancro's eMMC
+/// partitions came written from the factory, so the page only tells what
+/// they are — nothing here mounts or unmounts anything.
 pub fn mount(cx: &Ctx) -> Frame {
-    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
-
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
-    let bottom = match &s.mounts {
-        Err(why) => {
-            let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
-            widgets::footnote(&mut c, t, f, y, why)
-        }
-        Ok(mounts) if mounts.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::NONE)).trail(Trail::None)]).bottom,
-        Ok(mounts) => {
-            let subs: Vec<String> = mounts
-                .iter()
-                .map(|m| match m.holders.is_empty() {
-                    true => m.point.clone(),
-                    false => texts::mount::in_use_by(l, &m.point, m.holders.join(l.pick(texts::list::SEPARATOR))),
-                })
-                .collect();
-            let rows: Vec<Row> = mounts
-                .iter()
-                .zip(&subs)
-                .map(|(m, sub)| {
-                    let trail = if m.holders.is_empty() { Trail::Switch(m.mounted) } else { Trail::Text(l.pick(texts::mount::IN_USE)) };
-                    Row::new(&m.base).subtitle(sub).trail(trail)
-                })
-                .collect();
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            out.extend(list.rows.iter().zip(mounts).enumerate().map(|(i, (&rect, m))| {
-                let action = match m.holders.is_empty() {
-                    true => Action::MountToggle(i),
-                    false => Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE)),
-                };
-                Hit { rect, action }
-            }));
-            let y = match &s.mount_failure {
-                Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
-                None => list.bottom,
-            };
-            let about = match cx.info.slot.map(|s| s.letter()) {
-                Some(slot) => texts::mount::shows_slot(l, slot),
-                None => l.pick(texts::mount::SHOWS).into(),
-            };
-            widgets::footnote(&mut c, t, f, y, &about)
-        }
-    };
-
-    Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::MOUNT), top)
+    let subs: Vec<String> = CANCRO_PARTITIONS
+        .iter()
+        .map(|(_, part, kib)| format!("mmcblk0p{} · {}", part, fmt::bytes(kib * 1024)))
+        .collect();
+    let rows: Vec<Row> = CANCRO_PARTITIONS
+        .iter()
+        .zip(&subs)
+        .map(|((name, _, _), sub)| Row::new(*name).subtitle(sub).trail(Trail::None))
+        .collect();
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    let note = l.among(
+        "Mi 3 / Mi 4 出厂就分好区：28 个分区按名字写死在 eMMC 上，没有动态分区，也没有 A/B 槽位。",
+        "Mi 3 / Mi 4 出廠就分好區：28 個分區按名字寫死在 eMMC 上，沒有動態分區，也沒有 A/B 槽位。",
+        "The Mi 3 / Mi 4 leaves the factory with these 28 partitions fixed by name on its eMMC: no dynamic partitions, no A/B slots.",
+    );
+    let bottom = widgets::footnote(&mut c, t, f, list.bottom, note);
+    Frame::new(t, fit(c, t, bottom), Vec::new(), l.pick(texts::page::MOUNT), top)
 }
 
 /// Who made the recovery, as the About page names them under its version.
-const AUTHOR: &str = "© 2026 Kirk Lin";
+/// Kirk Lin wrote Skyward; this port of it to cancro carries the porter's
+/// name beside his.
+const AUTHOR: &str = "© 2026 Kirk Lin & 吐司Toast";
+
+/// How far below the top of the About page the owner's portrait sits,
+/// centred above the wordmark.
+const AVATAR_TOP_DP: f32 = 52.0;
 
 /// About this device, modelled on the stock「我的设备」: the wordmark, the
 /// version and its author over a moving colour field, and the summary,
@@ -478,7 +610,23 @@ pub fn about(cx: &Ctx) -> Frame {
     // how tall it comes to, then drawn that tall.
     let (_, _, bottom) = about_cards(cx, &mut Canvas::band(m.w, m.h * 3, 0..0, 0..0, Rgba { r: 0, g: 0, b: 0, a: 0 }));
     let mut c = Canvas::new(m.w, fitted(t, bottom));
-    let (out, summary_top, bottom) = about_cards(cx, &mut c);
+    let (mut out, summary_top, bottom) = about_cards(cx, &mut c);
+    // The porter's own portrait, centred above the wordmark when the
+    // recovery carries one. It is a photograph, so drawn from its RGBA
+    // pixels rather than as a vector like the rest of the interface.
+    if let Some(avatar) = crate::avatar::get() {
+        // The picture is carried at the pixel size it is drawn, 72 dp on a
+        // 480-dpi panel, so no resampling is needed.
+        let x = ((m.w as f32 - avatar.w as f32) / 2.0).round() as i32;
+        let y = m.dp(AVATAR_TOP_DP).round() as i32;
+        c.blend_rgba(x, y, avatar.w, avatar.h, &avatar.rgba);
+        // Five taps on the portrait open the hidden rainbow cat. The hit is
+        // in the canvas' own coordinates, as the other rows' hits are.
+        out.push(Hit {
+            rect: Rect::new(x as f32, y as f32, avatar.w as f32, avatar.h as f32),
+            action: Action::AvatarTap,
+        });
+    }
     let canvas = fit(c, t, bottom);
     let art = HeroArt {
         wordmark: widgets::wordmark(t, f, "Skyward", m.dp(233.7), m.dp(37.8)),
@@ -487,6 +635,92 @@ pub fn about(cx: &Ctx) -> Frame {
         runs: canvas.runs(),
     };
     Frame { header: false, hero: Some(art), ..Frame::new(t, canvas, out, cx.state.lang.pick(texts::page::ABOUT), summary_top) }
+}
+
+/// The hidden rainbow cat, opened by five taps on the owner's portrait.
+/// Its little film runs in the tick loop, which moves `nyan_frame` along;
+/// here we only draw whichever frame is current.
+///
+/// The film is 16:9 and the panel 9:16, so it is carried turned a quarter
+/// turn, as a wide screen on a phone held sideways: the frames themselves
+/// are turned in the resource, so the picture covers the whole panel with
+/// not one column cut and no stretching. The page's own controls stay
+/// upright over it — the way back is where it always is, and reads the
+/// right way up — so only the picture goes sideways.
+pub fn nyan(cx: &Ctx) -> Frame {
+    let t = cx.t;
+    let m = &t.m;
+    // The colour the film's own corners have, for the rows a band's edge
+    // leaves standing when a page is drawn in parts.
+    let night = Rgba::rgb(0, 33, 75);
+    let mut c = sheet(cx, m.h, night);
+    let top = m.content_top;
+    if let Some(film) = crate::nyan::get() {
+        let frame = &film.frames[cx.state.nyan_frame.min(film.frames.len() - 1)];
+        let (fw, fh) = (frame.w as usize, frame.h as usize);
+        let held = c.held();
+        let cols = c.cols();
+        let span = (cols.end - cols.start) as usize;
+        if fw > 0 && fh > 0 && span > 0 {
+            // Whole-number scale only, so a pixel cat stays sharp: 180 by 320
+            // becomes the panel's 1080 by 1920 exactly.
+            let scale = ((m.w as usize) / fw).min((m.h as usize) / fh).max(1);
+            let w = (fw * scale).min(m.w as usize);
+            let h = (fh * scale).min(m.h as usize);
+            let (x0, y0) = ((m.w as usize - w) / 2, (m.h as usize - h) / 2);
+            let mut row = vec![0u8; w * 4];
+            let mut widened = usize::MAX;
+            for dy in held.start as usize..held.end as usize {
+                if dy < y0 || dy >= y0 + h {
+                    continue;
+                }
+                let sy = (dy - y0) / scale;
+                if sy != widened {
+                    widened = sy;
+                    widen_row(frame, sy, fw, w, &mut row);
+                }
+                // Only the columns this canvas holds of the row: a page comes
+                // up a band or a column at a time as it opens.
+                let lo = x0.max(cols.start as usize);
+                let hi = (x0 + w).min(cols.end as usize);
+                if lo >= hi {
+                    continue;
+                }
+                let at = (dy - held.start as usize) * span * 4 + (lo - cols.start as usize) * 4;
+                let from = (lo - x0) * 4;
+                let n = (hi - lo) * 4;
+                if at + n <= c.data.len() {
+                    c.data[at..at + n].copy_from_slice(&row[from..from + n]);
+                }
+            }
+        }
+    }
+    let mut out = Frame::new(t, c, Vec::new(), "彩虹猫", top);
+    // The page carries no words of its own: the film fills it, and the only
+    // control on it is the way back. Leaving the title off also keeps it out
+    // of the bar, which would otherwise pick it up as the page slides.
+    out.header = false;
+    // One picture over the whole screen, and nothing to scroll: a finger
+    // resting on it must not rock the film.
+    out.fixed = true;
+    out.bg = night;
+    out
+}
+
+/// `row` filled with source row `sy` of `frame`, its rightmost `keep` columns
+/// across `wide` pixels. A pixel cat stays sharp when every source pixel
+/// becomes the same block of them.
+fn widen_row(frame: &crate::nyan::Frame, sy: usize, keep: usize, wide: usize, row: &mut [u8]) {
+    let fw = frame.w as usize;
+    let left = fw - keep;
+    let src = &frame.rgba[sy * fw * 4..][..fw * 4];
+    for i in 0..keep {
+        let px = &src[(left + i) * 4..(left + i) * 4 + 4];
+        let (x0, x1) = (i * wide / keep, (i + 1) * wide / keep);
+        for x in x0..x1 {
+            row[x * 4..x * 4 + 4].copy_from_slice(px);
+        }
+    }
 }
 
 /// The phone's processor by its marketing name in `l`, from the phone's
@@ -508,7 +742,10 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
         Fact { title: l.pick(texts::specs::MODEL), value: i.model.clone(), link: false },
         Fact { title: l.pick(texts::specs::STORAGE), value: storage, link: true },
     ];
-    if let Some(v) = &i.os_version {
+    // ROM 名（MIUI、MoKee 这些）由 skyward-info 从系统自己的属性里读出，
+    // 版本串拿原样的；关于页只管展示。
+    let os_version_text = i.os_version.clone();
+    if let Some(v) = &os_version_text {
         facts.push(Fact { title: l.pick(texts::specs::OS_VERSION), value: v.clone(), link: false });
     }
     if let Some(r) = &i.android {
@@ -531,7 +768,14 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     let y = widgets::spec_card(c, t, f, summary.bottom + m.card_gap, &fmt::model_lines(&i.model), &specs, &tone);
     let links = widgets::list_toned(c, t, f, y + m.card_gap, &[Row::new(l.pick(texts::page::SPECS)), Row::new(l.pick(texts::page::LOGS))], &tone);
     out.extend(hits(&links.rows, &[Action::Open(Screen::Specs), Action::Open(Screen::Logs)]));
-    (out, summary.rows[0].y, links.bottom)
+    // What this very image was built from, as the builds that travel name
+    // it: the device it was compiled for, when, and by whom.
+    let build = widgets::info_card(c, t, f, links.bottom + m.card_gap, &[
+        (l.pick(texts::specs::BUILD_DEVICE), i.model.clone()),
+        (l.pick(texts::specs::BUILD_TIME), BUILD_TIME.to_string()),
+        (l.pick(texts::specs::BUILDER), "吐司Toast".to_string()),
+    ]);
+    (out, summary.rows[0].y, build)
 }
 
 /// Every reading the recovery has, modelled on the stock「全部参数与信息」.
@@ -563,7 +807,8 @@ pub fn specs(cx: &Ctx) -> Frame {
     grid.push(Spec { icon: Outline::Tag, label: l.pick(texts::specs::CODENAME), value: i.codename.clone() });
     let mut y = widgets::spec_grid(&mut c, t, f, top, &grid);
 
-    if let Some(v) = &i.os_version {
+    let os_version_text = i.os_version.as_ref().map(|v| format!("MoKee A10 {v}"));
+    if let Some(v) = &os_version_text {
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::OS_VERSION), v.clone())]);
     }
     if let Some(r) = &i.android {
@@ -575,8 +820,9 @@ pub fn specs(cx: &Ctx) -> Frame {
     ]);
 
     let mut boot = Vec::new();
+    // 槽位一行总在：Mi 3 / Mi 4 没有 A/B 槽位，就写"无"。
+    boot.push((l.pick(texts::slot::CURRENT), i.slot.map(|s| s.letter().to_string()).unwrap_or_else(|| l.among("无".into(), "無".into(), "None".into()))));
     if let Some(s) = i.slot {
-        boot.push((l.pick(texts::slot::CURRENT), s.letter().to_string()));
         boot.push((l.pick(texts::page::UPDATE), fmt::snapshot(l, &i.snapshot).to_string()));
     }
     if let Some(unlocked) = i.boot.unlocked {
@@ -823,12 +1069,31 @@ pub fn install(cx: &Ctx) -> Frame {
     let methods = widgets::list(&mut c, t, f, y, &rows);
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
     let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
+    // One row does the whole of Magisk: pick a Magisk zip once, and it is
+    // flashed (its script patches boot) and its app put into the system
+    // partition afterwards; pick the APK on its own and it is put there too.
+    // No second pick, no guessing which of two rows a file belongs to.
+    let (magisk_row, magisk_act) =
+        one_click_row(cx, l.among("一键安装 Magisk", "一鍵安裝 Magisk", "Install Magisk"), Icon::Install, BLUE, InstallAs::Magisk);
+    let one_click = widgets::list(&mut c, t, f, methods.bottom + t.m.card_gap, &[magisk_row]);
+    out.extend(hits(&one_click.rows, &[magisk_act]));
+    let y = widgets::footnote(
+        &mut c,
+        t,
+        f,
+        one_click.bottom,
+        &l.among(
+            "选 Magisk 的 zip：自动卡刷（修补 boot），再把同名 apk 装进系统，重启后打开它管理模块。也可直接选 apk 单独安装。",
+            "選 Magisk 的 zip：自動卡刷（修補 boot），再把同名 apk 裝進系統，重啟後打開它管理模組。也可直接選 apk 單獨安裝。",
+            "Pick a Magisk zip: it is flashed (boot patched) and its app put into the system; open it after the phone restarts. An APK on its own is installed too.",
+        ),
+    );
     // A phone that can hold a second system installs one from here too.
     let what = l.pick(match cx.state.dual_boot {
         true => texts::install::WHAT_WITH_SECOND_SYSTEM,
         false => texts::install::WHAT,
     });
-    let y = widgets::footnote(&mut c, t, f, methods.bottom, what);
+    let y = widgets::footnote(&mut c, t, f, y, what);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
     let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
     let signature = widgets::list(&mut c, t, f, y, &[check]);
@@ -841,6 +1106,31 @@ pub fn install(cx: &Ctx) -> Frame {
         y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::install::FLASH_SKYWARD_AGAIN_NOTE));
     }
     Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
+}
+
+/// One of the install page's one-click rows: the file for it is picked in
+/// internal storage while it is open, and the decrypt page's way in is
+/// offered while it is not.
+fn one_click_row(cx: &Ctx, title: &'static str, icon: Icon, color: Rgba, kind: InstallAs) -> (Row<'static>, Action) {
+    let data = &cx.state.data;
+    let (subtitle, action) = if kind == InstallAs::Magisk && data.storage_open() {
+        // The Magisk package is looked for rather than picked: there is only
+        // ever the one of it in internal storage.
+        (
+            cx.state.lang.among("自动装内部存储里的 Magisk 包", "自動裝內部儲存裡的 Magisk 包", "Install the Magisk package in internal storage"),
+            Action::InstallMagiskNow,
+        )
+    } else if data.storage_open() {
+        (
+            cx.state.lang.among("从内部存储选择", "從內部儲存選擇", "Pick one from internal storage"),
+            Action::ChooseInstallAs(kind),
+        )
+    } else if *data == Data::Erased {
+        (cx.state.lang.pick(texts::data::ERASED), Action::Open(Screen::Decrypt))
+    } else {
+        (cx.state.lang.pick(texts::decrypt::NEEDED), Action::Open(Screen::Decrypt))
+    };
+    (Row::new(title).icon(color, icon).subtitle(subtitle), action)
 }
 
 /// How installing from `source` is named: on the install page, and as the
@@ -1322,6 +1612,35 @@ fn finished(
             out.extend(hits(&next.rows, &[Action::Open(Screen::Systems)]));
             afterwards_of(c, cx, next.bottom, true)
         }
+        Outcome::ModuleInstalled { name } => {
+            let hans = format!("{name} 已放入 Magisk 的模块文件夹，重启手机后它生效。");
+            let hant = format!("{name} 已放入 Magisk 的模組資料夾，重啟手機後它生效。");
+            let en = format!("{name} is where Magisk merges modules from; it takes effect when the phone restarts.");
+            let detail = l.among(hans.as_str(), hant.as_str(), en.as_str());
+            let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, &detail)]).bottom;
+            let next = widgets::list(c, t, f, y + gap, &[restart, again]);
+            out.extend(hits(&next.rows, &[Action::RebootTo(Target::System), another]));
+            afterwards_of(c, cx, next.bottom, true)
+        }
+        Outcome::AppInstalled { name, downloaded } => {
+            let (hans, hant, en) = match downloaded {
+                false => (
+                    format!("Magisk 应用已装进系统分区（{name}），重启手机后打开它管理模块。"),
+                    format!("Magisk 應用已裝進系統分割區（{name}），重啟手機後打開它管理模組。"),
+                    format!("The Magisk app ({name}) is in the system partition; open it to manage the modules once the phone restarts."),
+                ),
+                true => (
+                    format!("Magisk 应用已复制到内部存储的 Download 文件夹（{name}），开机后用系统的安装器装它。"),
+                    format!("Magisk 應用已複製到內部儲存的 Download 資料夾（{name}），開機後用系統的安裝器裝它。"),
+                    format!("The Magisk app ({name}) was copied to Download in the internal storage; install it with the system's installer once it starts."),
+                ),
+            };
+            let detail = l.among(hans.as_str(), hant.as_str(), en.as_str());
+            let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, &detail)]).bottom;
+            let next = widgets::list(c, t, f, y + gap, &[restart, again]);
+            out.extend(hits(&next.rows, &[Action::RebootTo(Target::System), another]));
+            afterwards_of(c, cx, next.bottom, true)
+        }
         Outcome::Cancelled => {
             let y = widgets::list(c, t, f, top, &[standing(l.pick(installed::CANCELLED), SLATE, Icon::Install, nothing_written)]).bottom;
             let next = widgets::list(c, t, f, y + gap, &[again]);
@@ -1426,6 +1745,37 @@ fn wipe_row(w: Wipe, s: &State) -> (&'static str, String) {
 /// What to erase: everything, as a factory reset does, or parts of it on
 /// their own, the cache partition among them where the phone has one; then
 /// a swipe erases what is chosen.
+/// Growing the system partition over cache, for system images (LineageOS
+/// 21's is 1.58 GiB) that the factory 1.25 GiB system partition cannot
+/// hold. Cache (384 MiB) is merged into system; user data keeps every file.
+/// Writes the new partition table and restarts into recovery, where the
+/// kernel reads the table anew. Cancro-only, so the texts are written
+/// here rather than into every locale.
+pub fn expand_system(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let y = widgets::section_first(&mut c, t, f, top, l.among("扩容 System 分区", "擴充 System 分區", "Expand the system partition"));
+    let warn = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            standing(l.among("把 Cache 并入 System", "把 Cache 併入 System", "Cache merges into system"), ORANGE, Icon::Systems, l.among("System 1.25 GB → 1.6 GB，Cache 分区消失", "System 1.25 GB → 1.6 GB，Cache 分區消失", "System grows 1.25 → 1.6 GB; cache is gone")),
+            standing(l.among("照片和数据不动", "照片和資料不動", "Photos and data stay put"), GREEN, Icon::Shield, l.among("Userdata 分区位置不变，只重写分区表", "Userdata 分區位置不變，只重寫分區表", "Userdata keeps its sectors; only the table is rewritten")),
+            standing(l.among("完成后自动重启", "完成後自動重啟", "Restarts when done"), BLUE, Icon::Power, l.among("重启后 system 变大，再刷大体积 ROM", "重啟後 system 變大，再刷大體積 ROM", "After the restart system is bigger: flash the large ROM then")),
+        ],
+    );
+    let mut y = widgets::footnote(&mut c, t, f, warn.bottom, l.among("电量低于 25% 会拒绝执行；扩容后无法用原分区表还原 Cache。", "電量低於 25% 會拒絕執行；擴充後無法用原分割表還原 Cache。", "Refused below 25% battery; cache cannot be restored afterwards."));
+    let (label, danger) = confirm_label(Confirm::ExpandSystem, cx.state);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::ExpandSystem) });
+    y = widgets::footnote(&mut c, t, f, track.y + track.h, l.among("只为刷入超过 1.25 GB 的 system 镜像需要（如 LOS21）。", "只為刷入超過 1.25 GB 的 system 映像需要（如 LOS21）。", "Only needed to flash a system image over 1.25 GB, such as LOS21."));
+    Frame::new(t, fit(c, t, y + t.m.dp(16.0)), out, l.among("扩容分区", "擴充分區", "Expand partitions"), top)
+}
+
 pub fn wipe(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let chosen = |w: Wipe| s.wipe[WIPES.iter().position(|&x| x == w).expect("every choice is one of WIPES")];
@@ -1896,6 +2246,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
+        Row::new(l.among("扩容 System 分区", "擴充 System 分區", "Expand system")).icon(GREEN, Icon::Systems),
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
     let out = hits(&tools.rows, &[
@@ -1904,6 +2255,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Action::Open(Screen::Relabel),
         Action::Open(Screen::Filesystems),
         Action::Open(Screen::Logs),
+        Action::Open(Screen::ExpandSystem),
         Action::Open(Screen::Update),
     ]);
     Frame::new(t, c, out, l.pick(texts::page::ADVANCED), top)

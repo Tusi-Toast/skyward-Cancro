@@ -1851,11 +1851,17 @@ pub fn device_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, title: &str, 
 
     let tx = card_x + m.inner + m.icon + m.icon_gap;
     let (tt, tb) = f.heading.ink(m.account_title_px);
-    let (st, sb) = f.body.ink(m.sub_px);
+    let mut sub_px = m.sub_px;
+    let room = right - m.chevron_inset - m.chevron_w - m.value_gap - tx;
+    // 整串都写着，写不下就把字号收小，绝不省略成「…」。
+    while sub_px > m.dp(9.0) && c.text_width(&f.body, sub, sub_px) > room {
+        sub_px -= 0.5;
+    }
+    let (st, sb) = f.body.ink(sub_px);
     let block = (tb - tt) + m.sub_gap + (sb - st);
     let ink_top = cy - block / 2.0;
     c.text_top(&f.heading, title, tx, ink_top, m.account_title_px, t.pal.text, None);
-    c.text_top(&f.body, sub, tx, ink_top + (tb - tt) + m.sub_gap, m.sub_px, t.pal.subtitle, None);
+    c.text_top(&f.body, sub, tx, ink_top + (tb - tt) + m.sub_gap, sub_px, t.pal.subtitle, None);
     chevron(c, t, right - m.chevron_inset, cy, t.pal.chevron);
 
     let tone = Tone::page(t);
@@ -2456,6 +2462,23 @@ pub fn facts(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, rows: &[Fact], tone
         c.text_vc(&f.value, &r.value, value_right - w, cy, m.sub_px, tone.value, Some(room));
     }
     Block { bottom: top + h, rows: rects }
+}
+
+/// 一排状态读数，主页机型卡下面那张卡：每项大一点的值在上、小标签在下，
+/// 均匀铺开。
+pub fn stats(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, cols: &[(String, &str)]) -> f32 {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let h = m.dp(92.0);
+    let w = right - card_x;
+    c.fill_round_rect(card_x, top, w, h, m.card_radius, t.pal.card);
+    let n = cols.len() as f32;
+    for (i, (value, label)) in cols.iter().enumerate() {
+        let cx = card_x + w * ((i as f32 + 0.5) / n);
+        c.text_center(&f.heading, value, cx, top + h * 0.40, m.dp(19.0), t.pal.text);
+        c.text_center(&f.body, label, cx, top + h * 0.72, m.sub_px, t.pal.subtitle);
+    }
+    top + h
 }
 
 /// The About page hardware card: the model in large type (`title` may hold

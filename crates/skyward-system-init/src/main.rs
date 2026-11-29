@@ -356,7 +356,9 @@ mod sys {
             -1 => Err(std::io::Error::last_os_error()).context("start a child to look into the root"),
             0 => unsafe {
                 let mut found: libc::stat = std::mem::zeroed();
-                let runs = libc::chroot(root.as_ptr()) == 0 && libc::stat(path.as_ptr(), &mut found) == 0 && found.st_mode & libc::S_IFMT == libc::S_IFREG && found.st_mode & 0o111 != 0;
+                // `st_mode` is a 32-bit field on every phone, while the file
+                // type bits are read into a narrower `mode_t` on a 32-bit one.
+                let runs = libc::chroot(root.as_ptr()) == 0 && libc::stat(path.as_ptr(), &mut found) == 0 && found.st_mode & libc::S_IFMT as libc::mode_t as u32 == libc::S_IFREG as libc::mode_t as u32 && found.st_mode & 0o111 != 0;
                 libc::_exit(if runs { 0 } else { 1 })
             },
             child => {

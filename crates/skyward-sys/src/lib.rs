@@ -54,24 +54,69 @@ fn yes_or_no(value: Option<&str>) -> Option<bool> {
 /// Every system property whose name starts with `prefix`, with its value.
 #[cfg(target_os = "android")]
 pub fn props(prefix: &str) -> Vec<(String, String)> {
-    use std::ffi::{c_char, c_void, CStr};
-    unsafe extern "C" {
-        fn __system_property_read_callback(
-            pi: *const libc::prop_info,
-            callback: unsafe extern "C" fn(cookie: *mut c_void, name: *const c_char, value: *const c_char, serial: u32),
-            cookie: *mut c_void,
-        );
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    type Callback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32);
+    type ReadCallback = unsafe extern "C" fn(*const libc::prop_info, Callback, *mut c_void);
+    type ReadBuffers = unsafe extern "C" fn(*const libc::prop_info, *mut c_char, *mut c_char) -> libc::c_int;
+
+    /// How one property's name and value are read out of the property area:
+    /// by callback where bionic has that, into two buffers where it does not.
+    enum Reading {
+        Callback(ReadCallback),
+        Buffers(ReadBuffers),
+    }
+
+    unsafe extern "C" fn collect(pi: *const libc::prop_info, cookie: *mut c_void) {
+        let all = unsafe { &mut *cookie.cast::<Vec<*const libc::prop_info>>() };
+        all.push(pi);
     }
     unsafe extern "C" fn take(cookie: *mut c_void, name: *const c_char, value: *const c_char, _serial: u32) {
         let all = unsafe { &mut *cookie.cast::<Vec<(String, String)>>() };
         let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
         all.push((name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()));
     }
-    unsafe extern "C" fn each(pi: *const libc::prop_info, cookie: *mut c_void) {
-        unsafe { __system_property_read_callback(pi, take, cookie) };
+
+    // Reading a property by callback arrived with Android 8; before it, the
+    // reader fills two buffers instead. Both are looked up in the bionic this
+    // process is running against, so one binary reads either.
+    let sym = |name: &str| -> *mut c_void {
+        let Ok(name) = CString::new(name) else { return std::ptr::null_mut() };
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
+    };
+    let by_callback = sym("__system_property_read_callback");
+    let reading = if !by_callback.is_null() {
+        Reading::Callback(unsafe { std::mem::transmute::<*mut c_void, ReadCallback>(by_callback) })
+    } else {
+        let by_buffers = sym("__system_property_read");
+        if by_buffers.is_null() {
+            eprintln!("this bionic reads no property by either way; none read");
+            return Vec::new();
+        }
+        Reading::Buffers(unsafe { std::mem::transmute::<*mut c_void, ReadBuffers>(by_buffers) })
+    };
+
+    let mut infos: Vec<*const libc::prop_info> = Vec::new();
+    unsafe { libc::__system_property_foreach(collect, (&mut infos as *mut Vec<*const libc::prop_info>).cast()) };
+    let mut all: Vec<(String, String)> = Vec::with_capacity(infos.len());
+    for pi in infos {
+        match reading {
+            Reading::Callback(read) => unsafe {
+                read(pi, take, (&mut all as *mut Vec<(String, String)>).cast());
+            },
+            Reading::Buffers(read) => {
+                // bionic's own limits: a name is at most 32 bytes and a value
+                // at most PROP_VALUE_MAX, both NUL-terminated.
+                let mut name = [0 as c_char; 33];
+                let mut value = [0 as c_char; libc::PROP_VALUE_MAX as usize + 1];
+                if unsafe { read(pi, name.as_mut_ptr(), value.as_mut_ptr()) } <= 0 {
+                    continue;
+                }
+                let (name, value) = unsafe { (CStr::from_ptr(name.as_ptr()), CStr::from_ptr(value.as_ptr())) };
+                all.push((name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()));
+            }
+        }
     }
-    let mut all: Vec<(String, String)> = Vec::new();
-    unsafe { libc::__system_property_foreach(each, (&mut all as *mut Vec<(String, String)>).cast()) };
     all.retain(|(name, _)| name.starts_with(prefix));
     all
 }
@@ -80,6 +125,68 @@ pub fn props(prefix: &str) -> Vec<(String, String)> {
 #[cfg(not(target_os = "android"))]
 pub fn props(_prefix: &str) -> Vec<(String, String)> {
     Vec::new()
+}
+
+/// Two calls this binary would otherwise have to find in the phone's libc.
+///
+/// `getrandom` only appeared in bionic in Android 10 and `copy_file_range` in
+/// 9, though both are thin wrappers of a system call the kernel has had since
+/// 3.17. A phone from before them fails at load with "cannot locate symbol",
+/// so they are spelled out here over that system call: the binary brings its
+/// own, and the phone's libc is never asked.
+#[cfg(target_os = "android")]
+mod newer_calls {
+    use std::ffi::c_void;
+
+    /// The numbers the kernel gives these on each architecture.
+    #[cfg(target_arch = "arm")]
+    const GETRANDOM: libc::c_long = 384;
+    #[cfg(target_arch = "arm")]
+    const COPY_FILE_RANGE: libc::c_long = 391;
+    #[cfg(target_arch = "aarch64")]
+    const GETRANDOM: libc::c_long = 278;
+    #[cfg(target_arch = "aarch64")]
+    const COPY_FILE_RANGE: libc::c_long = 285;
+
+    /// `ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: libc::size_t, flags: libc::c_uint) -> libc::ssize_t {
+        unsafe { libc::syscall(GETRANDOM, buf, len, flags) as libc::ssize_t }
+    }
+
+    /// `ssize_t copy_file_range(int, off64_t *, int, off64_t *, size_t, unsigned)`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn copy_file_range(
+        fd_in: libc::c_int,
+        off_in: *mut libc::off64_t,
+        fd_out: libc::c_int,
+        off_out: *mut libc::off64_t,
+        len: libc::size_t,
+        flags: libc::c_uint,
+    ) -> libc::ssize_t {
+        unsafe { libc::syscall(COPY_FILE_RANGE, fd_in, off_in, fd_out, off_out, len, flags) as libc::ssize_t }
+    }
+}
+
+/// Symbols an old ramdisk's libc is missing, provided by this binary itself.
+///
+/// `__register_atfork` only appeared in bionic in Android 6 (API 23), but
+/// Rust's std references it unconditionally on Android — no API level
+/// survives that. TWRP 3.x ramdisks carry a libc from before it, so load
+/// time dies with "cannot locate symbol __register_atfork". The executable
+/// defines it here: the loader resolves std's reference to this copy without
+/// ever asking the phone's libc. Recovery never forks from Rust code, so a
+/// no-op that returns a null handle is safe; bionic uses the return as an
+/// opaque token, not a required value.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __register_atfork(
+    _prepare: Option<unsafe extern "C" fn()>,
+    _parent: Option<unsafe extern "C" fn()>,
+    _child: Option<unsafe extern "C" fn()>,
+    _dso_handle: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
 }
 
 /// Ask init to set a property; init refuses names the caller's SELinux

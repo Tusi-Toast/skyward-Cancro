@@ -1,4 +1,6 @@
 pub mod app;
+pub mod avatar;
+pub mod nyan;
 pub mod canvas;
 pub mod charge;
 pub mod color;

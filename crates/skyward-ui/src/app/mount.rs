@@ -66,64 +66,20 @@ mod tests {
     }
 
     #[test]
-    fn partitions_mount_while_an_update_waits_to_merge() {
-        let (f, mut i) = (fonts(), info());
-        i.snapshot = SnapshotState::Snapshotted;
+    fn the_mount_page_lists_the_model_partition_table_read_only() {
+        let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Mount, &f, &i);
-        app.set_mounts(Ok(vec![
-            MountRow { base: "vendor".into(), point: "/vendor".into(), mounted: false, holders: Vec::new() },
-            MountRow { base: "odm".into(), point: "/odm".into(), mounted: true, holders: Vec::new() },
-        ]));
+        // cancro 的分区出厂写死，页面只读：列了 28 个分区，没有任何开关。
         let frame = app.frame(&f, &i);
-        assert_eq!(frame.hits.iter().map(|h| h.action).collect::<Vec<_>>(), [Action::MountToggle(0), Action::MountToggle(1)]);
-        assert_eq!(tap(&mut app, &f, &i, Action::MountToggle(0)), vec![Effect::Mount("vendor".into())], "through its snapshot");
+        assert!(frame.hits.is_empty(), "nothing on the page mounts or unmounts");
+        assert!(frame.canvas.h > H, "28 partitions make the page longer than a screen");
     }
 
     #[test]
-    fn the_mount_page_toggles_each_partition() {
+    fn a_failed_mount_stays_cleared_when_the_page_is_left() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Mount, &f, &i);
-        app.set_mounts(Ok(vec![
-            MountRow { base: "system".into(), point: "/mnt/system".into(), mounted: true, holders: Vec::new() },
-            MountRow { base: "vendor".into(), point: "/vendor".into(), mounted: false, holders: Vec::new() },
-        ]));
-        let frame = app.frame(&f, &i);
-        assert!(frame.hits.iter().any(|h| h.action == Action::MountToggle(0)), "the first partition has a toggle");
-        assert!(frame.hits.iter().any(|h| h.action == Action::MountToggle(1)), "the second partition has a toggle");
-        assert!(!frame.hits.iter().any(|h| matches!(h.action, Action::Toggle(_))), "partitions mount read-only");
-        // A mounted partition unmounts, an unmounted one mounts.
-        assert_eq!(app.act(Action::MountToggle(0), 0), vec![Effect::Unmount("system".into())]);
-        assert_eq!(app.act(Action::MountToggle(1), 0), vec![Effect::Mount("vendor".into())]);
-    }
-
-    #[test]
-    fn a_partition_in_use_cannot_be_unmounted() {
-        let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Mount, &f, &i);
-        let held = vec!["touch_report".to_string(), "touchsensor".to_string()];
-        app.set_mounts(Ok(vec![
-            MountRow { base: "odm".into(), point: "/odm".into(), mounted: true, holders: held },
-            MountRow { base: "vendor".into(), point: "/vendor".into(), mounted: true, holders: Vec::new() },
-        ]));
-        let frame = app.frame(&f, &i);
-        assert!(matches!(frame.hits[0].action, Action::Unavailable(_)), "the programs using odm keep it");
-        assert_eq!(frame.hits[1].action, Action::MountToggle(1));
-        let busy = frame.hits[0].action;
-        assert!(tap(&mut app, &f, &i, busy).is_empty());
-        app.tick(1000);
-        assert_eq!(app.deadline(1000), Some(TOAST_MS), "it says why");
-    }
-
-    #[test]
-    fn a_failed_mount_stays_on_the_page_until_the_next_try() {
-        let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Mount, &f, &i);
-        app.set_mounts(Ok(vec![MountRow { base: "vendor".into(), point: "/vendor".into(), mounted: false, holders: Vec::new() }]));
         let failure = MountFailure { mounting: true, base: "vendor".into(), detail: "mount vendor_b: no filesystem".into() };
-        app.mount_failed(failure.clone());
-        assert_eq!(app.state.mount_failure, Some(failure.clone()));
-        assert_eq!(app.act(Action::MountToggle(0), 0), vec![Effect::Mount("vendor".into())]);
-        assert_eq!(app.state.mount_failure, None, "trying again clears it");
         app.mount_failed(failure);
         app.key(Key::Back, 0);
         assert_eq!(app.screen(), Screen::Home);

@@ -225,6 +225,20 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // 崩溃了也要留下话：panic 走 abort，stderr 在 recovery 里没人接，
+    // 写进 kmsg（dmesg 里能查到哪一行、什么断言）。
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+        let _ = skyward_sys::kmsg(&format!("skyward PANIC at {at}: {info}"));
+    }));
+
+    // A kernel that predates Android's own `by-name` links keeps them under
+    // each host controller instead; they are linked where every lookup looks
+    // before any of them runs. Where ueventd already made them, this is one
+    // stat and nothing else.
+    if let Err(e) = skyward_block::ensure_by_name() {
+        eprintln!("partitions by name: {e:#}");
+    }
     // init starts the recovery service by path with no arguments.
     let started_as = std::env::args_os().next().unwrap_or_default();
     let name = Path::new(&started_as).file_name().unwrap_or_default();
@@ -645,9 +659,12 @@ fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
     Ok(handed)
 }
 
-/// The folder the recovery's own programs load their libraries from.
-#[cfg(target_os = "android")]
+/// The folder the recovery's own programs load their libraries from: `lib64`
+/// on a 64-bit phone, `lib` on a 32-bit one, which cancro is.
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
 const RECOVERY_LIBRARIES: &str = "/system/lib64";
+#[cfg(all(target_os = "android", target_pointer_width = "32"))]
+const RECOVERY_LIBRARIES: &str = "/system/lib";
 
 /// How long logd may take to say it is ready once started.
 #[cfg(target_os = "android")]
@@ -825,7 +842,16 @@ fn recovery() -> Result<()> {
             // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
             if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
-                programs.extend(prepare(&cfg, booted_slot()?)?);
+                // A single-slot phone has no slot to read and no super to map:
+                // its partitions are there by name, as the kernel left them.
+                // So the absence of a slot is not an error, and asking for one
+                // must not end the recovery.
+                match booted_slot() {
+                    Ok(slot) => programs.extend(prepare(&cfg, slot)?),
+                    Err(e) => skyward_sys::kmsg(&format!(
+                        "no slot: the partitions are as the kernel left them ({e:#})"
+                    ))?,
+                }
             }
             let root = Path::new("/");
             ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)

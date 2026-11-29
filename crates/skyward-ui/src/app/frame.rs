@@ -17,6 +17,9 @@ pub struct Frame {
     pub hits: Vec<Hit>,
     pub title: &'static str,
     pub back: bool,
+    /// A page that fills the screen with one thing and stays put under a
+    /// finger: nothing to scroll, and no pull past an end either.
+    pub fixed: bool,
     /// The page opens with its title in large type, scrolling away with it.
     pub header: bool,
     /// Where the page's content starts; once it slides under the top of
@@ -198,6 +201,7 @@ impl Frame {
             hits,
             title,
             back: true,
+            fixed: false,
             header: true,
             content_top,
             hero: None,

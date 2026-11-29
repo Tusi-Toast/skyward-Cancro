@@ -8,8 +8,13 @@ use anyhow::Result;
 use std::path::Path;
 
 /// blkid is one of the commands in the ramdisk's box of them, which takes
-/// the name of the one to run.
-const BOX: &str = "toybox";
+/// the name of the one to run as its first argument. On a modern Android
+/// that box is toybox; on cancro's generation it is busybox, which dispatches
+/// on argv[0] too and carries the blkid applet. The busybox name is used
+/// directly so that a recovery whose "toybox" is only a symlink to busybox
+/// still works: invoking that symlink as argv[0] makes busybox look for a
+/// toybox applet and fail with "applet not found".
+const BOX: &str = "busybox";
 const BLKID: &str = "blkid";
 
 /// What reads an erofs superblock, ending well only on one.

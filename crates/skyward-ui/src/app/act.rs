@@ -7,6 +7,27 @@ impl App {
     pub(super) fn act(&mut self, action: Action, now: u64) -> Vec<Effect> {
         let l = self.state.lang;
         match action {
+            // A one-click row: remember what the file chosen is to become,
+            // and open internal storage for it as an install row does.
+            Action::ChooseInstallAs(kind) => {
+                self.state.install_as = kind;
+                return self.act(Action::Open(Screen::Choose(Place::Storage)), now);
+            }
+            // The one-click Magisk row finds the package itself, so the file
+            // list is never shown.
+            Action::InstallMagiskNow => return self.install_magisk_now(now),
+            // Five taps on the owner's portrait open the rainbow cat. Any
+            // other page, or a pause, starts the count over.
+            Action::AvatarTap => {
+                self.state.avatar_taps = self.state.avatar_taps.saturating_add(1);
+                if self.state.avatar_taps >= 5 {
+                    self.state.avatar_taps = 0;
+                    self.state.nyan_frame = 0;
+                    self.nyan_at = now;
+                    return self.act(Action::Open(Screen::Nyan), now);
+                }
+                return Vec::new();
+            }
             Action::Open(s) => {
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
@@ -33,6 +54,10 @@ impl App {
                 self.refresh();
             }
             Action::Back | Action::CloseSearch => return self.back(now),
+            Action::Sleep => {
+                self.sleep(now);
+                return vec![Effect::Ticks];
+            }
             Action::Theme { dark } => {
                 if self.state.dark != dark {
                     self.state.dark = dark;
@@ -709,6 +734,7 @@ impl App {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
             Confirm::Reboot => fx.push(Effect::Reboot(TARGETS[self.state.reboot])),
+            Confirm::ExpandSystem => fx.push(Effect::ExpandSystem),
             Confirm::Wipe => {
                 let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
                 match chosen.is_empty() {

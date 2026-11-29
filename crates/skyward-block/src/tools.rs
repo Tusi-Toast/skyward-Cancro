@@ -6,19 +6,32 @@ use anyhow::{Context, Result};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Where the recovery's own programs are.
-const BIN: &str = "/system/bin";
+/// Where the recovery's own programs are, in the order they are looked in.
+/// A ramdisk that Android 10 and later build keeps them in `/system/bin`;
+/// the ones before it kept them in `/sbin`, which is where TWRP's still are,
+/// and where every recovery of cancro's generation put them.
+const BINS: [&str; 2] = ["/system/bin", "/sbin"];
 
 /// Where the installed system keeps the programs a recovery ramdisk does
 /// not carry, as a recovery mounts that system, and the directories they
 /// load libraries from: the system's own first, since they were built
 /// against them, then the recovery's.
 const SYSTEM_BIN: &str = "/mnt/system/system/bin";
-pub const SYSTEM_LIB64: &str = "/mnt/system/system/lib64";
-const SYSTEM_LIBRARIES: [&str; 2] = [SYSTEM_LIB64, RECOVERY_LIB64];
 
-/// Where the recovery's own libraries are.
+/// Where the recovery's own libraries are. A 64-bit phone keeps them in
+/// `/system/lib64`; a 32-bit one, which cancro is, in `/system/lib`.
+#[cfg(target_pointer_width = "64")]
 pub const RECOVERY_LIB64: &str = "/system/lib64";
+#[cfg(target_pointer_width = "32")]
+pub const RECOVERY_LIB64: &str = "/system/lib";
+
+/// The same for the installed system's libraries, when a recovery mounts it.
+#[cfg(target_pointer_width = "64")]
+pub const SYSTEM_LIB64: &str = "/mnt/system/system/lib64";
+#[cfg(target_pointer_width = "32")]
+pub const SYSTEM_LIB64: &str = "/mnt/system/system/lib";
+
+const SYSTEM_LIBRARIES: [&str; 2] = [SYSTEM_LIB64, RECOVERY_LIB64];
 
 /// The partition the installed system's programs come from, as the mount
 /// page names it.
@@ -65,7 +78,15 @@ pub struct Ran {
 /// The program `name`: the recovery's own, or the installed system's for
 /// one the recovery does not carry.
 pub fn find(name: &str) -> Result<Tool, Missing> {
-    look(name, Path::new(BIN), Path::new(SYSTEM_BIN))
+    let system_bin = Path::new(SYSTEM_BIN);
+    let mut missing = Missing::Absent(name.to_string());
+    for bin in BINS {
+        match look(name, Path::new(bin), system_bin) {
+            Ok(tool) => return Ok(tool),
+            Err(e) => missing = e,
+        }
+    }
+    Err(missing)
 }
 
 fn look(name: &str, bin: &Path, system_bin: &Path) -> Result<Tool, Missing> {

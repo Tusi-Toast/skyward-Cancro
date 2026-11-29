@@ -4,8 +4,9 @@
 
 use crate::codes::{op, response};
 use crate::dataset::Command;
+use crate::fmtp::Port;
 use crate::responder::{Device, Incoming, Outgoing, Received, Reply, Responder, Storage, DATASET_MAX};
-use crate::usb::{Halt, Next, Port};
+use crate::usb::{Halt, Next};
 use anyhow::{anyhow, ensure, Context, Result};
 use jiff::tz::TimeZone;
 use skyward_sys::kmsg;
@@ -13,21 +14,14 @@ use skyward_sys::worker::{self, Teller, Told};
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// What init waits for, beside adbd's own, before it binds the function:
-/// its descriptors are written.
-const READY: &str = "sys.usb.ffs.mtp.ready";
-
 /// How long the phone waits for the thread to give a storage back.
 const GIVE_BACK: Duration = Duration::from_secs(10);
-
-/// How long init may take to hand the port to adb alone.
-const PORT_SWITCH: Duration = Duration::from_secs(5);
 
 enum Message {
     /// Offer this storage, or none; the sender hears once nothing is under
@@ -64,40 +58,38 @@ pub struct Service {
     /// What the phone asks of the thread, each of which wakes it.
     messages: Teller<Message>,
     stop: Arc<AtomicBool>,
+    /// The number of the thread serving, whose kernel calls the phone's
+    /// stop wakes out of the kernel.
+    tid: Arc<AtomicI32>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
 impl Service {
-    /// Set the MTP function up and serve it: init can bind it from now on,
-    /// and the computer finds no storage until one is offered.
+    /// Set the MTP function up and serve it: the computer finds no storage
+    /// until one is offered.
     pub fn start(device: Device, zone: TimeZone) -> Result<Service> {
         let (messages, asked) = worker::telling().context("make the MTP thread's wake pipe")?;
-        let port = Port::open(asked.fd())?;
         let stop = Arc::new(AtomicBool::new(false));
         let responder = Responder::new(device, zone, stop.clone());
-        let mail = Mailbox { asked, pending: VecDeque::new(), stop: stop.clone() };
-        skyward_sys::set_prop(READY, "1")?;
+        let closing = stop.clone();
+        // 线程把自己的线程号放在这里：它可能整段睡在内核的 read 里等电脑
+        // 说话，停服务时得用一个空信号把它叫出来。
+        let tid = Arc::new(AtomicI32::new(0));
+        let waking = tid.clone();
         let thread = thread::Builder::new()
             .name("mtp".into())
             .spawn(move || {
-                let mut port = port;
-                let served = serve(&mut port, responder, mail);
-                if let Err(e) = &served {
-                    let _ = kmsg(&format!("mtp: file transfer stops: {e:#}"));
-                    // The port loses the function with its descriptors, and
-                    // with it adb, unless it offers adb alone first.
-                    skyward_sys::usb::set_mtp(false);
-                    if skyward_sys::prop("sys.usb.state").as_deref() == Some("mtp,adb")
-                        && let Err(e) = skyward_sys::usb::switch("adb", PORT_SWITCH)
-                    {
-                        let _ = kmsg(&format!("mtp: the port kept file transfer: {e:#}"));
-                    }
-                }
-                drop(port);
-                served
+                // 内核的 f_mtp 自己应答电脑的描述符与驱动绑定询问，不用谁
+                // 写什么进去：/dev/mtp_usb 打开就能用，读它要等电脑配置了
+                // 功能才开始——所以打开一次就够，等的这些时候电话说的话
+                // 照常收下。
+                let mut mail = Mailbox { asked, pending: VecDeque::new(), stop: closing.clone() };
+                let mut port = Port::open(mail.asked.fd(), closing.clone(), tid.clone())?;
+                kmsg("mtp: the kernel's function is open")?;
+                serve(&mut port, responder, mail)
             })
             .context("start the MTP thread")?;
-        Ok(Service { messages, stop, thread: Some(thread) })
+        Ok(Service { messages, stop, tid: waking, thread: Some(thread) })
     }
 
     /// Whether the thread still serves; one that failed says why once
@@ -121,6 +113,16 @@ impl Service {
         given.recv_timeout(GIVE_BACK).map_err(|_| anyhow!("the MTP thread has not let go of the storage"))
     }
 
+    /// Offer `storage`, or none, without waiting for the thread to take it
+    /// in: the pages hold a finger's answer while this is asked, and a
+    /// computer's session ending must not freeze them. Callers that must
+    /// know the storage is free (before wiping or installing) use `offer`.
+    pub fn offer_soon(&self, storage: Option<Storage>) -> Result<()> {
+        let (done, _given) = mpsc::channel();
+        self.stop.store(true, Ordering::Relaxed);
+        self.send(Message::Offer(storage, done))
+    }
+
     /// The zone the times of files are told in.
     pub fn set_zone(&self, zone: TimeZone) -> Result<()> {
         self.send(Message::Zone(zone))
@@ -132,13 +134,18 @@ impl Service {
         self.end()
     }
 
+    /// Stop serving: the thread may sleep in a kernel call that waits for
+    /// the computer, so it is woken with the empty signal before the join.
     fn end(&mut self) -> Result<()> {
         let Some(thread) = self.thread.take() else { return Ok(()) };
         self.stop.store(true, Ordering::Relaxed);
         // A thread that has ended already says why when joined.
         let _ = self.send(Message::Stop);
+        let tid = self.tid.load(Ordering::Relaxed);
+        if tid > 0 {
+            crate::fmtp::wake_tid(tid);
+        }
         let served = thread.join().expect("the MTP thread does not panic");
-        skyward_sys::set_prop(READY, "0")?;
         served
     }
 }
@@ -169,7 +176,7 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
             }
             continue;
         }
-        kmsg("mtp: the computer configured the function")?;
+        kmsg("mtp: the function is offered to the computer")?;
         let ended = session(port, &mut r, &mut mail);
         r.disconnected();
         port.disconnected().context("give up what was under way")?;
@@ -228,7 +235,9 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
                 continue;
             }
             Err(Halt::Failed(e)) => return Err(e).context("read a command"),
-            Err(halt @ (Halt::Cancelled | Halt::Stopped)) => unreachable!("waiting for a command is no transaction to end: {halt:?}"),
+            // 电脑在电脑说话之前取消，就再等它的下一条；电话要停就停。
+            Err(Halt::Cancelled) => continue,
+            Err(Halt::Stopped) => return Ok(Ended::Stop),
         };
         let Some(cmd) = Command::read(&bytes) else {
             kmsg(&format!("mtp: {} bytes came that are no command", bytes.len()))?;

@@ -16,6 +16,45 @@ pub mod usb;
 
 pub const BY_NAME: &str = "/dev/block/by-name";
 
+/// Where a kernel that predates Android's own `by-name` links made them.
+const PLATFORM: &str = "/dev/block/platform";
+
+/// Make sure `BY_NAME` leads to the phone's partitions, and say where they
+/// are. Android 10 and later's ueventd makes `/dev/block/by-name`; the
+/// kernels before it make one `by-name` folder under each host controller
+/// instead, so a recovery running on one of those links the first of them
+/// where every lookup already looks. Called once as the recovery starts.
+#[cfg(target_os = "android")]
+pub fn ensure_by_name() -> Result<PathBuf> {
+    let by_name = Path::new(BY_NAME);
+    if by_name.is_dir() {
+        return Ok(by_name.to_path_buf());
+    }
+    let mut found = Vec::new();
+    // `/dev/block/bootdevice` is what Qualcomm's init links to the
+    // controller the phone boots from; prefer it where both are there.
+    let bootdevice = Path::new("/dev/block/bootdevice/by-name");
+    if bootdevice.is_dir() {
+        found.push(bootdevice.to_path_buf());
+    }
+    if let Ok(dirs) = fs::read_dir(PLATFORM) {
+        for dir in dirs.flatten() {
+            let candidate = dir.path().join("by-name");
+            if candidate.is_dir() {
+                found.push(candidate);
+            }
+        }
+    }
+    let target = found.into_iter().next().with_context(|| format!("no by-name folder under {PLATFORM} or /dev/block/bootdevice"))?;
+    std::os::unix::fs::symlink(&target, by_name).with_context(|| format!("link {BY_NAME} to {}", target.display()))?;
+    Ok(by_name.to_path_buf())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn ensure_by_name() -> Result<PathBuf> {
+    Ok(PathBuf::from(BY_NAME))
+}
+
 /// A bootloader parameter such as `androidboot.slot_suffix`, from bootconfig
 /// or, on kernels without it, the command line. Root tools can rewrite the
 /// matching `ro.boot.*` properties; these files come from the kernel.
@@ -86,9 +125,12 @@ pub fn list_by_name(dir: impl AsRef<Path>) -> Result<Vec<Partition>> {
 #[cfg(target_os = "android")]
 pub fn size_bytes(path: impl AsRef<Path>) -> Result<u64> {
     use std::os::unix::io::AsRawFd;
-    // _IOR(0x12, 114, size_t) on aarch64 Linux. bionic's ioctl request arg is
-    // a c_int, so the request is reinterpreted into it rather than widened.
-    const BLKGETSIZE64: u32 = 0x8008_1272;
+    // _IOR(0x12, 114, size_t): the size written into the request is that of
+    // a pointer, so it is worked out here instead of being written as the
+    // aarch64 constant, which a 32-bit phone answers with ENOTTY. bionic's
+    // ioctl request arg is a c_int, so it is reinterpreted into it rather
+    // than widened.
+    const BLKGETSIZE64: u32 = (2 << 30) | ((std::mem::size_of::<usize>() as u32) << 16) | (0x12 << 8) | 114;
     let f = fs::File::open(path.as_ref())
         .with_context(|| format!("open {}", path.as_ref().display()))?;
     let mut size: u64 = 0;

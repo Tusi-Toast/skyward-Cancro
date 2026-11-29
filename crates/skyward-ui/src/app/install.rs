@@ -60,6 +60,29 @@ impl Pick {
     }
 }
 
+/// What the file a place's folder opens is to be asked for as: a package
+/// the installer runs, a Magisk module unpacked where Magisk merges
+/// modules from, or an app put where Android finds it. The one-click rows
+/// of the install page set it, and the file chosen spends it once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallAs {
+    #[default]
+    Update,
+    Module,
+    Apk,
+    /// The one-tap Magisk row: the file decides for itself — an APK goes
+    /// straight in, a Magisk zip is flashed and then its app is installed.
+    Magisk,
+}
+
+/// What the file picked is to become, once its install is asked for.
+enum Start {
+    Module,
+    App,
+    Update,
+    Magisk,
+}
+
 /// Where installing stands, as the installer last told.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Install {
@@ -204,6 +227,33 @@ impl App {
         s.reflash = None;
     }
 
+    /// The one-click Magisk row: nothing is picked, the runtime finds the
+    /// package in internal storage and flashes it, then installs its app.
+    /// The page goes up straight away with the size and the name filled in
+    /// once it is known.
+    pub(super) fn install_magisk_now(&mut self, now: u64) -> Vec<Effect> {
+        match self.state.install {
+            Install::Idle | Install::Finished { .. } => {
+                self.begin_install(Install::Checking { size: 0, stage: None }, Source::File(Place::Storage), None);
+                self.open(Screen::Installing);
+                vec![Effect::InstallMagisk(String::new())]
+            }
+            _ => {
+                self.say(self.state.lang.pick(INSTALL_UNFINISHED), now);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Name the package the install page is about, for an install the
+    /// runtime found by itself rather than the user picking it.
+    pub fn name_package(&mut self, name: String) {
+        self.state.package_name = Some(name);
+        if self.screen() == Screen::Installing {
+            self.refresh();
+        }
+    }
+
     /// What the system asked of the recovery before it started.
     pub fn set_asked(&mut self, asked: Asked) {
         self.state.asked = asked;
@@ -287,10 +337,17 @@ impl App {
     }
 
     /// Install the file of `size` bytes at `path` in `place`, its page
-    /// following how it goes; one install at a time.
+    /// following how it goes; one install at a time. The one-click rows
+    /// send the file as they mean to: a Magisk module, or an app.
     pub(super) fn install_file(&mut self, place: Place, path: String, size: u64, now: u64) -> Vec<Effect> {
         let name = file_name(&path);
-        self.install_named(Source::File(place), name, size, Effect::InstallFile(place, path), now)
+        let start = match self.start_for(&path) {
+            Start::Module => Effect::InstallModule(path),
+            Start::App => Effect::InstallApp(path),
+            Start::Update => Effect::InstallFile(place, path),
+            Start::Magisk => Effect::InstallMagisk(path),
+        };
+        self.install_named(Source::File(place), name, size, start, now)
     }
 
     /// Install the file of `size` bytes at the full `path`, opened in the
@@ -298,7 +355,28 @@ impl App {
     pub(super) fn install_opened(&mut self, path: String, size: u64, now: u64) -> Vec<Effect> {
         let source = Source::Opened { drive: std::path::Path::new(&path).starts_with(USB_DRIVE) };
         let name = file_name(&path);
-        self.install_named(source, name, size, Effect::InstallPath(path), now)
+        let start = match self.start_for(&path) {
+            Start::Module => Effect::InstallModule(path),
+            Start::App => Effect::InstallApp(path),
+            Start::Update => Effect::InstallPath(path),
+            Start::Magisk => Effect::InstallMagisk(path),
+        };
+        self.install_named(source, name, size, start, now)
+    }
+
+    /// How the file at `path` is asked for: as the one-click row chose, or,
+    /// when the file was chosen for a plain install, as an app when it is
+    /// one. The choice is spent on its use.
+    fn start_for(&mut self, path: &str) -> Start {
+        let as_ = std::mem::take(&mut self.state.install_as);
+        let apk = std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
+        match as_ {
+            InstallAs::Magisk => Start::Magisk,
+            InstallAs::Module => Start::Module,
+            InstallAs::Apk if apk => Start::App,
+            _ if apk => Start::App,
+            _ => Start::Update,
+        }
     }
 
     /// Install the file `name` of `size` bytes from `source`, `start` asking

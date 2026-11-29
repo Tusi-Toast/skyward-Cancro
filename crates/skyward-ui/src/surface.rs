@@ -916,3 +916,556 @@ pub mod kms {
         }
     }
 }
+
+/// A present target for panels whose kernel driver predates DRM/KMS: the
+/// framebuffer console's device, `/dev/graphics/fb0`, as msm8974's `mdss_fb`
+/// and every other 3.x Qualcomm display driver expose it.
+///
+/// Nothing here is fixed to one panel: the pixel format is read from the
+/// driver's own `fb_var_screeninfo` and the canvas's RGBA is packed into it,
+/// so RGBX, BGRA and the rest all work without a per-device constant.
+#[cfg(target_os = "android")]
+pub mod fb {
+    use super::*;
+    use anyhow::{anyhow, Context};
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
+
+    const FBIOGET_VSCREENINFO: libc::c_int = 0x4600;
+    const FBIOPUT_VSCREENINFO: libc::c_int = 0x4601;
+    const FBIOGET_FSCREENINFO: libc::c_int = 0x4602;
+    const FBIOPAN_DISPLAY: libc::c_int = 0x4606;
+    const FBIOBLANK: libc::c_int = 0x4611;
+    /// _IOW('F', 0x20, __u32): the same on 32- and 64-bit.
+    const FBIO_WAITFORVSYNC: libc::c_int = 0x4004_4620;
+
+    const FB_BLANK_UNBLANK: libc::c_int = 0;
+    const FB_BLANK_NORMAL: libc::c_int = 1;
+    const FB_BLANK_POWERDOWN: libc::c_int = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Bitfield {
+        offset: u32,
+        length: u32,
+        msb_right: u32,
+    }
+
+    /// The kernel's `fb_var_screeninfo`, field for field. `unsigned long`
+    /// fields are `c_ulong` so the layout is right on 32- and 64-bit alike.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VarScreeninfo {
+        xres: u32,
+        yres: u32,
+        xres_virtual: u32,
+        yres_virtual: u32,
+        xoffset: u32,
+        yoffset: u32,
+        bits_per_pixel: u32,
+        grayscale: u32,
+        red: Bitfield,
+        green: Bitfield,
+        blue: Bitfield,
+        transp: Bitfield,
+        nonstd: u32,
+        activate: u32,
+        height: u32,
+        width: u32,
+        accel_flags: u32,
+        pixclock: u32,
+        left_margin: u32,
+        right_margin: u32,
+        upper_margin: u32,
+        lower_margin: u32,
+        hsync_len: u32,
+        vsync_len: u32,
+        sync: u32,
+        vmode: u32,
+        rotate: u32,
+        colorspace: u32,
+        reserved: [u32; 4],
+    }
+
+    /// The kernel's `fb_fix_screeninfo`.
+    #[repr(C)]
+    struct FixScreeninfo {
+        id: [u8; 16],
+        smem_start: libc::c_ulong,
+        smem_len: u32,
+        type_: u32,
+        type_aux: u32,
+        visual: u32,
+        xpanstep: u16,
+        ypanstep: u16,
+        ywrapstep: u16,
+        line_length: u32,
+        mmio_start: libc::c_ulong,
+        mmio_len: u32,
+        accel: u32,
+        capabilities: u16,
+        reserved: [u16; 2],
+    }
+
+    impl Default for VarScreeninfo {
+        fn default() -> Self {
+            // All zero is what the kernel fills in; nothing here is a
+            // default worth guessing at.
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
+    /// How the display stands, as `KmsSurface` keeps it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Power {
+        On,
+        Resting,
+        Off,
+    }
+
+    /// One channel of the screen's pixel, as the driver describes it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Channel {
+        offset: u32,
+        length: u32,
+    }
+
+    impl Channel {
+        /// `value` (0-255) placed in this channel's bits.
+        fn pack(self, value: u8) -> u32 {
+            if self.length == 0 {
+                return 0;
+            }
+            let max = if self.length >= 32 { u32::MAX } else { (1u32 << self.length) - 1 };
+            (((value as u32 * max) + 127) / 255) << self.offset
+        }
+    }
+
+    pub struct FbSurface {
+        file: File,
+        map: *mut u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        /// Bytes from one row's start to the next.
+        line: usize,
+        red: Channel,
+        green: Channel,
+        blue: Channel,
+        /// Where the panel expects per-pixel opacity, if at all. It is
+        /// always fed 255: stale frame memory in those bits would otherwise
+        /// let the hardware blend every frame with whatever was there.
+        alpha: Channel,
+        /// Rows the driver has memory for: two or more means frames are
+        /// panned between instead of copied over the one being scanned out.
+        rows: u32,
+        /// Which of `rows / h` frames the next goes into.
+        back: u32,
+        power: Power,
+        summary: String,
+    }
+
+    impl FbSurface {
+        pub fn open(path: &str) -> Result<Self> {
+            let file = OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {path}"))?;
+            let fd = file.as_raw_fd();
+            // The panel keeps its blank state in the driver, not in the
+            // process that mapped it: a recovery started again while the
+            // screen rested is handed a panel the driver will not pan, with
+            // EPERM. Ask for the display back both ways the driver offers,
+            // and keep what each said — the way that works is not the same
+            // on every msm kernel.
+            let unblank = unsafe { libc::ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK) };
+            let wake = format!(
+                "unblank ioctl -> {unblank} {:?}; sysfs blank -> {:?}; ",
+                std::io::Error::last_os_error(),
+                std::fs::write("/sys/class/graphics/fb0/blank", b"0")
+            );
+            let mut var = VarScreeninfo::default();
+            if unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("read the mode of {path}"));
+            }
+            // A driver that comes up in 16 bits is asked for 32; one that
+            // cannot give them is refused rather than drawn into wrongly.
+            if var.bits_per_pixel != 32 {
+                let mut asked = var;
+                asked.bits_per_pixel = 32;
+                asked.red = Bitfield { offset: 0, length: 8, msb_right: 0 };
+                asked.green = Bitfield { offset: 8, length: 8, msb_right: 0 };
+                asked.blue = Bitfield { offset: 16, length: 8, msb_right: 0 };
+                asked.transp = Bitfield { offset: 24, length: 8, msb_right: 0 };
+                if unsafe { libc::ioctl(fd, FBIOPUT_VSCREENINFO, &asked) } == 0 {
+                    var = asked;
+                    if unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
+                        return Err(std::io::Error::last_os_error()).with_context(|| format!("read the mode of {path}"));
+                    }
+                }
+            }
+            if var.bits_per_pixel != 32 {
+                return Err(anyhow!("{path} is {} bits per pixel, and only 32 is drawn", var.bits_per_pixel));
+            }
+            let mut fix = std::mem::MaybeUninit::<FixScreeninfo>::zeroed();
+            if unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO, fix.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("read the layout of {path}"));
+            }
+            let fix = unsafe { fix.assume_init() };
+            let (w, h, line) = (var.xres, var.yres, fix.line_length as usize);
+            if w == 0 || h == 0 || line < w as usize * 4 {
+                return Err(anyhow!("{path} reports {w}x{h} with a {line}-byte line"));
+            }
+            let rows = (var.yres_virtual / h).max(1);
+            let len = (line * (h as usize) * rows as usize).min(fix.smem_len as usize);
+            let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+            if map == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("map {path}"));
+            }
+            let id = fix.id.iter().take_while(|b| **b != 0).map(|b| *b as char).collect::<String>();
+            let channel = |b: Bitfield| Channel { offset: b.offset, length: b.length };
+            let (mut red, mut green, mut blue) = (channel(var.red), channel(var.green), channel(var.blue));
+            let mut alpha = channel(var.transp);
+            // msm 的 mdss_fb 报的通道布局和面板实际接的线对不上。真机的实测
+            // 把它定死了：按驱动报的 r=24 g=16 b=8 写，蓝色图标上屏变红、
+            // 绿色不变、蓝灰变棕——蓝落在了物理红线上、绿落在绿线上，即面板
+            // 真实布局是标准 RGBA 字节序 r=0 g=8 b=16 t=24（此前按"整体偏一
+            // 个字节"理解成 r=16 g=8 b=0 是反的，又把红蓝调换了回来）。
+            // 只在驱动报出这一组特征时才改，别的机器不动。
+            let mismapped = var.red.length == 8
+                && var.red.offset == 24
+                && var.green.offset == 16
+                && var.blue.offset == 8
+                && var.transp.offset == 0;
+            if mismapped {
+                red = Channel { offset: 0, length: 8 };
+                green = Channel { offset: 8, length: 8 };
+                blue = Channel { offset: 16, length: 8 };
+                alpha = Channel { offset: 24, length: 8 };
+            }
+            // 面板到底怎么排的，只能问驱动。留一份在现场，出颜色问题时有据可查。
+            let probe = format!(
+                "id={id} {w}x{h} virt={}x{} bpp={} line={} rows={} \
+                 driver r={}:{} g={}:{} b={}:{} t={}:{} -> using r={}:{} g={}:{} b={}:{} a={}:{} {wake}\n",
+                var.xres_virtual, var.yres_virtual, var.bits_per_pixel, line, rows,
+                var.red.offset, var.red.length, var.green.offset, var.green.length,
+                var.blue.offset, var.blue.length, var.transp.offset, var.transp.length,
+                red.offset, red.length, green.offset, green.length, blue.offset, blue.length,
+                alpha.offset, alpha.length,
+            );
+            let _ = std::fs::write("/skyward/run/fb-probe.txt", probe.as_bytes());
+            let summary = format!(
+                "fbdev {} {w}x{h}, {} bits per pixel, {line}-byte lines, {} frame{} of memory",
+                if id.is_empty() { path } else { id.as_str() },
+                var.bits_per_pixel,
+                rows,
+                if rows == 1 { "" } else { "s" }
+            );
+            Ok(FbSurface {
+                file,
+                map: map.cast(),
+                len,
+                w,
+                h,
+                line,
+                red,
+                green,
+                blue,
+                alpha,
+                rows,
+                back: 0,
+                power: Power::On,
+                summary,
+            })
+        }
+
+        pub fn describe(&self) -> &str {
+            &self.summary
+        }
+
+        pub fn is_on(&self) -> bool {
+            self.power == Power::On
+        }
+
+        pub fn is_off(&self) -> bool {
+            self.power == Power::Off
+        }
+
+        /// `KMS`'s rest, on a driver that has no low-power mode: the display
+        /// is blanked but keeps its mode, so coming back is a copy and an
+        /// unblank.
+        pub fn rest(&mut self) -> Result<()> {
+            if self.power == Power::On {
+                self.blank(FB_BLANK_NORMAL).context("rest the display")?;
+                self.power = Power::Resting;
+            }
+            Ok(())
+        }
+
+        pub fn turn_off(&mut self) -> Result<()> {
+            if self.power != Power::Off {
+                self.blank(FB_BLANK_POWERDOWN).context("turn the display off")?;
+                self.power = Power::Off;
+            }
+            Ok(())
+        }
+
+        pub fn speed_up(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn blank(&self, how: libc::c_int) -> std::io::Result<()> {
+            if unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK, how) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn pan(&self, yoffset: u32) -> Result<()> {
+            let mut var = VarScreeninfo::default();
+            let fd = self.file.as_raw_fd();
+            if unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("read the mode to pan");
+            }
+            var.yoffset = yoffset;
+            if unsafe { libc::ioctl(fd, FBIOPAN_DISPLAY, &var) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("pan the display");
+            }
+            Ok(())
+        }
+
+        /// Pan the panel to `yoffset`, waking it first if the driver has it
+        /// in a state it will not pan out of. The msm driver behind this
+        /// phone's fbdev answers EPERM to a pan on a panel it has blanked,
+        /// and an unblank on its own does not clear that — the panel has to
+        /// be taken down and brought back up. Which way works is the
+        /// kernel's business, so each is tried in turn and what each said is
+        /// kept in `/skyward/run/fb-pan.txt` for the next one to read.
+        fn pan_awake(&mut self, yoffset: u32) -> Result<()> {
+            let first = match self.pan(yoffset) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            let fd = self.file.as_raw_fd();
+            let mut log = format!("pan failed: {first:#}\n");
+            let say = |log: &mut String, what: &str, wake: i32, pan: &Result<()>| {
+                match pan {
+                    Ok(()) => log.push_str(&format!("{what} (wake {wake}) -> pan ok\n")),
+                    Err(e) => log.push_str(&format!("{what} (wake {wake}) -> {e:#}\n")),
+                }
+            };
+            // Asking for the display without taking it down first.
+            let w = unsafe { libc::ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK) };
+            let p = self.pan(yoffset);
+            say(&mut log, "unblank", w, &p);
+            if p.is_ok() {
+                let _ = std::fs::write("/skyward/run/fb-pan.txt", &log);
+                return Ok(());
+            }
+            // Down and back up through the driver.
+            let w1 = unsafe { libc::ioctl(fd, FBIOBLANK, FB_BLANK_POWERDOWN) };
+            let w2 = unsafe { libc::ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK) };
+            let p = self.pan(yoffset);
+            say(&mut log, "powerdown then unblank", w1 | w2, &p);
+            if p.is_ok() {
+                let _ = std::fs::write("/skyward/run/fb-pan.txt", &log);
+                return Ok(());
+            }
+            // The same, by the node the driver puts beside the frame.
+            let s1 = std::fs::write("/sys/class/graphics/fb0/blank", b"4").is_ok();
+            let s2 = std::fs::write("/sys/class/graphics/fb0/blank", b"0").is_ok();
+            let p = self.pan(yoffset);
+            say(&mut log, "sysfs blank 4 then 0", i32::from(s1 && s2), &p);
+            if p.is_ok() {
+                let _ = std::fs::write("/skyward/run/fb-pan.txt", &log);
+                return Ok(());
+            }
+            // Setting the mode again, which some drivers take as a wake.
+            let mut var = VarScreeninfo::default();
+            if unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } == 0 {
+                var.yoffset = 0;
+                let w = unsafe { libc::ioctl(fd, FBIOPUT_VSCREENINFO, &var) };
+                let p = self.pan(yoffset);
+                say(&mut log, "put the mode back", w, &p);
+                if p.is_ok() {
+                    let _ = std::fs::write("/skyward/run/fb-pan.txt", &log);
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::write("/skyward/run/fb-pan.txt", &log);
+            Err(first).context("pan the display, after waking it every way the driver offers")
+        }
+    }
+
+    impl Drop for FbSurface {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.map.cast(), self.len) };
+        }
+    }
+
+    impl FbSurface {
+        /// Whether the panel's pixel in memory is a canvas's own four bytes,
+        /// red then green then blue then opaque: a frame then goes in a row
+        /// at a time instead of a pixel at a time, which on a phone whose
+        /// memory bandwidth is all it has is the difference between a film
+        /// that moves and one that crawls.
+        fn straight(&self) -> bool {
+            let channel = |offset, length| Channel { offset, length };
+            self.w as usize * 4 <= self.line
+                && self.red == channel(0, 8)
+                && self.green == channel(8, 8)
+                && self.blue == channel(16, 8)
+                && self.alpha == channel(24, 8)
+        }
+    }
+
+    impl Surface for FbSurface {
+        fn size(&self) -> (u32, u32) {
+            (self.w, self.h)
+        }
+
+        /// The frame is packed straight into the frame memory the panel
+        /// scans out. Where the driver gives memory for two frames, the one
+        /// on screen is never written into: the next frame is built in the
+        /// other and the panel is panned to it, which is a flip in all but
+        /// name and needs no wait for the panel's own timing.
+        fn present(&mut self, canvas: &Canvas) -> Result<()> {
+            if (canvas.w, canvas.h) != (self.w, self.h) {
+                return Err(anyhow!("canvas {}x{} does not match the display {}x{}", canvas.w, canvas.h, self.w, self.h));
+            }
+            let (red, green, blue, alpha) = (self.red, self.green, self.blue, self.alpha);
+            // The panel is woken before anything is handed to it: a pan on
+            // a panel the driver has blanked is refused outright, and the
+            // wake that would have cleared it comes after.
+            if self.power != Power::On {
+                self.blank(FB_BLANK_UNBLANK).context("turn the display on")?;
+                self.power = Power::On;
+            }
+            let base = self.back as usize * self.line * self.h as usize;
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.map.add(base), self.line * self.h as usize) };
+            let row = self.w as usize * 4;
+            if self.straight() {
+                // The bytes are already the panel's: hand each row over whole.
+                for y in 0..self.h as usize {
+                    dst[y * self.line..y * self.line + row].copy_from_slice(&canvas.data[y * row..(y + 1) * row]);
+                }
+            } else {
+                for y in 0..self.h as usize {
+                    let out = &mut dst[y * self.line..y * self.line + row];
+                    let src = &canvas.data[y * row..(y + 1) * row];
+                    for (out, px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                        let value = red.pack(px[0]) | green.pack(px[1]) | blue.pack(px[2]) | alpha.pack(255);
+                        out.copy_from_slice(&value.to_ne_bytes());
+                    }
+                }
+            }
+            if self.rows > 1 {
+                self.pan_awake(self.back * self.h)?;
+                self.back = (self.back + 1) % self.rows;
+            } else {
+                let mut arg: u32 = 0;
+                unsafe { libc::ioctl(self.file.as_raw_fd(), FBIO_WAITFORVSYNC, &mut arg) };
+            }
+            Ok(())
+        }
+
+        /// A pan takes effect at the panel's next frame start, and a copy
+        /// into the only frame there is has already happened.
+        fn settle(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
+/// The phone's display, whichever way its driver offers it: through KMS where
+/// the kernel has DRM, and through fbdev where it predates it.
+///
+/// A KMS panel is what every device Skyward has run on so far has; fbdev is
+/// what a 3.x Qualcomm kernel gives, where `msm_sdrm` is not built and the
+/// only scanout device is `/dev/graphics/fb0`.
+#[cfg(target_os = "android")]
+pub enum Panel {
+    Kms(kms::KmsSurface),
+    Fb(fb::FbSurface),
+}
+
+#[cfg(target_os = "android")]
+impl Panel {
+    /// Open whichever display this phone has, KMS first.
+    pub fn open() -> Result<Self> {
+        match kms::KmsSurface::open("/dev/dri/card0") {
+            Ok(s) => Ok(Panel::Kms(s)),
+            Err(kms) => {
+                eprintln!("no KMS display ({kms:#}); trying fbdev");
+                let mut last = None;
+                for path in ["/dev/graphics/fb0", "/dev/fb0"] {
+                    match fb::FbSurface::open(path) {
+                        Ok(s) => return Ok(Panel::Fb(s)),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                Err(anyhow::anyhow!("no display: neither KMS nor fbdev came up: {:#}", last.unwrap_or(kms)))
+            }
+        }
+    }
+
+    pub fn describe(&self) -> &str {
+        match self {
+            Panel::Kms(s) => s.describe(),
+            Panel::Fb(s) => s.describe(),
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        match self {
+            Panel::Kms(s) => s.is_on(),
+            Panel::Fb(s) => s.is_on(),
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        match self {
+            Panel::Kms(s) => s.is_off(),
+            Panel::Fb(s) => s.is_off(),
+        }
+    }
+
+    pub fn rest(&mut self) -> Result<()> {
+        match self {
+            Panel::Kms(s) => s.rest(),
+            Panel::Fb(s) => s.rest(),
+        }
+    }
+
+    pub fn turn_off(&mut self) -> Result<()> {
+        match self {
+            Panel::Kms(s) => s.turn_off(),
+            Panel::Fb(s) => s.turn_off(),
+        }
+    }
+
+    pub fn speed_up(&mut self) -> Result<()> {
+        match self {
+            Panel::Kms(s) => s.speed_up(),
+            Panel::Fb(s) => s.speed_up(),
+        }
+    }
+
+    pub fn present(&mut self, canvas: &Canvas) -> Result<()> {
+        match self {
+            Panel::Kms(s) => s.present(canvas),
+            Panel::Fb(s) => s.present(canvas),
+        }
+    }
+
+    pub fn settle(&mut self) -> Result<()> {
+        match self {
+            Panel::Kms(s) => s.settle(),
+            Panel::Fb(s) => s.settle(),
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Panel::Kms(s) => s.size(),
+            Panel::Fb(s) => s.size(),
+        }
+    }
+}

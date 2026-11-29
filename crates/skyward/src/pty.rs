@@ -19,8 +19,10 @@ pub struct Shell {
     /// The screen's side of the terminal.
     master: File,
     child: Child,
-    /// Readable once the shell has ended.
-    ended: OwnedFd,
+    /// Readable once the shell has ended, where the kernel has `pidfd_open`.
+    /// Before Linux 5.3 it has none, and the terminal itself says so: reading
+    /// the screen's side back gives nothing once the shell's side closes.
+    ended: Option<OwnedFd>,
 }
 
 impl Shell {
@@ -68,17 +70,26 @@ impl Shell {
             });
         }
         let child = command.spawn().with_context(|| format!("start {SHELL}"))?;
-        let ended = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
-        if ended < 0 {
-            return Err(io::Error::last_os_error()).context("watch the shell");
-        }
-        let ended = unsafe { OwnedFd::from_raw_fd(ended as RawFd) };
+        let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        let ended = if opened < 0 {
+            let e = io::Error::last_os_error();
+            // A kernel that never had pidfd_open: waiting on the terminal is
+            // enough, since the shell's side closing makes it readable.
+            eprintln!("the kernel has no pidfd_open ({e}); the terminal says when the shell ends");
+            None
+        } else {
+            Some(unsafe { OwnedFd::from_raw_fd(opened as RawFd) })
+        };
         Ok(Shell { master: File::from(master), child, ended })
     }
 
     /// What to wait on: the shell writing, and the shell ending.
-    pub fn fds(&self) -> [RawFd; 2] {
-        [self.master.as_raw_fd(), self.ended.as_raw_fd()]
+    pub fn fds(&self) -> Vec<RawFd> {
+        let mut fds = vec![self.master.as_raw_fd()];
+        if let Some(ended) = &self.ended {
+            fds.push(ended.as_raw_fd());
+        }
+        fds
     }
 
     /// What the shell wrote since the last call. Once nothing holds the
