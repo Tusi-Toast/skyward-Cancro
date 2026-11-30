@@ -1,41 +1,49 @@
 # Skyward for Xiaomi Mi 4 (cancro)
 
-基于 [Skyward](https://github.com/SkywardOS/skyward) 的第三方 Recovery 移植版，GPL-3.0 开源。
+基于 [Skyward](https://github.com/kirklin/skyward) 的第三方 Recovery 移植版，GPL-3.0 开源。
 
 ## 功能
 
 - **一键扩容 System 到 3GB**：运行时读取手机真实 GPT 生成新分区表，16/32/64GB eMMC 通用；扩容前自动把原表备份到 `/data/local/tmp/gpt-before-expand.bin`
-- 刷入 LineageOS 21 等大体积 system 镜像（原厂 1.25GB / 旧扩容 1.6GB 都不够，必须 3GB）
 - 简体 / 繁体中文界面
 - 文件传输（MTP，cancro 3.4 内核适配）
+- 备份、擦除、刷入、文件管理、终端等 Recovery 常用功能
 
-## 刷机步骤
+## 刷入
 
-1. 手机进 fastboot，刷入本 Recovery：`fastboot flash recovery skyward-cancro.img`
-2. 进 Recovery → **扩容 System** → 自动重启
-3. 安装 LineageOS 21 原包 → 开机
+手机进 fastboot，执行：
 
-## ⚠️ 重要警告
+```bash
+fastboot flash recovery skyward-cancro.img
+```
+
+然后进 Recovery 即可使用。
+
+## ⚠️ 关于扩容
 
 - **扩容会清空 data 分区里的所有资料**（照片、应用、文件），操作前请备份。userdata 起点会改变，旧数据无法保留。
-- 不扩容直接刷 LOS 21 会报 `E1001: Failed to update system image`。
-- 刷机有风险。救砖方法：MiFlash 线刷 MIUI 9 出厂包可恢复分区表。
+- 只有需要大体积 system 镜像时才扩容；原厂 1.25GB 分区装不下的镜像才需要。
 - 扩容前请把手机充到 25% 以上。
+- 原分区表会自动备份到 `/data/local/tmp/gpt-before-expand.bin`，需要时可手动恢复。
 
-## 文件说明
+## 救砖
+
+刷机有风险。万一变砖，用 MiFlash 线刷 MIUI 9 出厂包即可恢复分区表。
+
+## 文件
 
 - `skyward-cancro.img` — Recovery 镜像（16MB，刷入 recovery 分区）
-- `skyward-source.zip` — 完整源码（git archive 导出，不含编译产物）
+- `crates/` — 完整源码（本仓库即为源码仓库，默认分支 `cancro-port`）
 
 ## 源码
 
-源码包 `skyward-source.zip` 解开后按 Skyward 的标准方式编译：
+本仓库是 Skyward 的 fork，`main` 分支保持上游原样，移植改动在 `cancro-port` 分支。按 Skyward 的标准方式编译：
 
 ```bash
 cargo build --release --target armv7-linux-androideabi -p skyward
 ```
 
-本移植版的设备配置在 `devices/cancro.toml`，打包脚本在 `../cancro-skyward/legacy/slim_pack.py`（不在本源码包内，镜像已预编译好）。
+设备配置在 `devices/cancro.toml`。
 
 ## 许可
 
