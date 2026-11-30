@@ -551,7 +551,7 @@ install_and_wipe = "滑動以安裝並清除"
 merge = "滑動以合併"
 fix = "滑動以修復"
 switch_and_reboot = "滑動以切換並重新啟動"
-expand_system = "滑動以擴充 System"
+expand_system = "滑動擴充 · data 資料將全部丟失"
 remove = "滑動以刪除"
 
 [page]

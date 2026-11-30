@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub mod area;
 pub mod dm;
+pub mod gpt;
 pub mod erase;
 pub mod fsck;
 pub mod fstab;

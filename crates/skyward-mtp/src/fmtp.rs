@@ -244,6 +244,12 @@ impl Port {
         self.enabled
     }
 
+    /// Take back the belief that the computer has the function configured:
+    /// a kernel call that fails at once says otherwise.
+    pub fn forget_enabled(&mut self) {
+        self.enabled = false;
+    }
+
     /// There is nothing to wait for here that the kernel does not wait for
     /// itself: its reads sleep until the computer configures the function
     /// and speaks. Whether the phone has something to ask right now.

@@ -635,7 +635,7 @@ install_and_wipe = "Slide to install and wipe"
 merge = "Slide to merge"
 fix = "Slide to fix"
 switch_and_reboot = "Slide to switch and reboot"
-expand_system = "Slide to expand System"
+expand_system = "Slide to expand - all data will be erased"
 remove = "Slide to remove"
 
 # What pages are called, both on the rows that open them and in their own

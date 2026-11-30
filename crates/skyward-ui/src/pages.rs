@@ -22,7 +22,7 @@ use crate::theme::Theme;
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-11-29 19:47";
+const BUILD_TIME: &str = "2026-11-30 13:55";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};
@@ -1763,12 +1763,12 @@ pub fn expand_system(cx: &Ctx) -> Frame {
         f,
         y,
         &[
-            standing(l.among("把 Cache 并入 System", "把 Cache 併入 System", "Cache merges into system"), ORANGE, Icon::Systems, l.among("System 1.25 GB → 1.6 GB，Cache 分区消失", "System 1.25 GB → 1.6 GB，Cache 分區消失", "System grows 1.25 → 1.6 GB; cache is gone")),
-            standing(l.among("照片和数据不动", "照片和資料不動", "Photos and data stay put"), GREEN, Icon::Shield, l.among("Userdata 分区位置不变，只重写分区表", "Userdata 分區位置不變，只重寫分區表", "Userdata keeps its sectors; only the table is rewritten")),
+            standing(l.among("System 扩到 3 GB", "System 擴到 3 GB", "Grow System to 3 GB"), ORANGE, Icon::Systems, l.among("从 userdata 头部划出空间，用于刷入 LOS 21 等大镜像", "從 userdata 頭部劃出空間，用於刷入 LOS 21 等大映像", "Take space from the head of userdata for LOS 21 and other large images")),
+            standing(l.among("data 里的资料会全部丢失", "data 裡的資料會全部丟失", "Everything in data is lost"), RED, Icon::Wipe, l.among("userdata 起点改变，原有照片、应用、文件都无法保留，请先备份", "userdata 起點改變，原有照片、應用程式、檔案都無法保留，請先備份", "userdata moves, so photos, apps and files cannot be kept: back up first")),
             standing(l.among("完成后自动重启", "完成後自動重啟", "Restarts when done"), BLUE, Icon::Power, l.among("重启后 system 变大，再刷大体积 ROM", "重啟後 system 變大，再刷大體積 ROM", "After the restart system is bigger: flash the large ROM then")),
         ],
     );
-    let mut y = widgets::footnote(&mut c, t, f, warn.bottom, l.among("电量低于 25% 会拒绝执行；扩容后无法用原分区表还原 Cache。", "電量低於 25% 會拒絕執行；擴充後無法用原分割表還原 Cache。", "Refused below 25% battery; cache cannot be restored afterwards."));
+    let mut y = widgets::footnote(&mut c, t, f, warn.bottom, l.among("电量低于 25% 会拒绝执行；原分区表备份在 /data/local/tmp/gpt-before-expand.bin。", "電量低於 25% 會拒絕執行；原分割表備份在 /data/local/tmp/gpt-before-expand.bin。", "Refused below 25% battery; the old table is saved at /data/local/tmp/gpt-before-expand.bin."));
     let (label, danger) = confirm_label(Confirm::ExpandSystem, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::ExpandSystem) });

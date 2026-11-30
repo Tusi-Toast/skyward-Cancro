@@ -155,7 +155,9 @@ fn failed(step: Step) -> impl FnOnce(anyhow::Error) -> Stop {
 pub struct Plan {
     data: Entry,
     cache: Option<Entry>,
-    metadata: Entry,
+    /// /metadata, where the phone has the partition for it; phones of
+    /// cancro's era have none.
+    metadata: Option<Entry>,
     /// The filesystem each partition is made afresh as, where the system
     /// asked for one.
     reformat: Option<String>,
@@ -176,7 +178,12 @@ pub fn factory_reset(reformat: Option<String>) -> Result<Plan, Stop> {
         if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
-        Ok(Ok(Plan { data, cache: cache()?, metadata: first(METADATA)?, reformat }))
+        // The table can name a cache partition the phone no longer has:
+        // cancro's, expanded over cache, dropped the partition while its
+        // line in the table stayed. A cache the phone does not have is
+        // like /metadata of an older phone: no part to erase.
+        let cache = cache()?.filter(|cache| fstab::device(cache).is_ok());
+        Ok(Ok(Plan { data, cache, metadata: first(METADATA).ok(), reformat }))
     })();
     match plan {
         Ok(Ok(plan)) => Ok(plan),
@@ -239,8 +246,10 @@ impl Plan {
             tell(Event::At(Step::Cache));
             remake_cache(cache, &made_as(cache)).map_err(failed(Step::Cache))?;
         }
-        tell(Event::At(Step::Metadata));
-        remake(&self.metadata, &made_as(&self.metadata)).map_err(failed(Step::Metadata))?;
+        if let Some(metadata) = &self.metadata {
+            tell(Event::At(Step::Metadata));
+            remake(metadata, &made_as(metadata)).map_err(failed(Step::Metadata))?;
+        }
         if !keep_memtag_mode {
             bcb::forget_memtag_mode(&bcb::misc()).map_err(failed(Step::Metadata))?;
         }
@@ -271,7 +280,10 @@ pub fn parts(steps: Vec<Step>, logs: &[String], reformat: Option<String>) -> Res
     );
     let cache = match steps.contains(&Step::Cache) {
         false => None,
-        true => Some(cache().map_err(failed(Step::Cache))?.ok_or(Stop::Refused(Refusal::NoCache))?),
+        // As in a factory reset: the table can keep a /cache line for a
+        // partition the phone no longer has. Asking to wipe it then is
+        // refused as where there is no cache, not failed midway.
+        true => Some(cache().map_err(failed(Step::Cache))?.filter(|cache| fstab::device(cache).is_ok()).ok_or(Stop::Refused(Refusal::NoCache))?),
     };
     Ok(Parts { steps, cache, logs: logs.iter().map(PathBuf::from).collect(), reformat })
 }

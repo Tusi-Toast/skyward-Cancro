@@ -34,6 +34,12 @@ pub const SDCARD: &str = "/sdcard";
 /// The phone's owner, the first of its users.
 const OWNER: u32 = 0;
 
+/// What opening a data partition that holds no filesystem at all ends
+/// with: an erased one, which the next format fills afresh. What the
+/// screens say of it is that it was erased, not that it would not open.
+pub const NO_FILESYSTEM: &str =
+    "the data partition holds no filesystem: it was erased whole, and a format makes one afresh";
+
 /// Unwrap the key the phone keeps for its data partition and give the
 /// storage hardware the form of it that lasts until the phone is started
 /// again.
@@ -99,6 +105,13 @@ fn open(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Opened> {
         // A phone that names the partition once per filesystem it might
         // hold mounts it with the entry of the one it holds.
         let holds = skyward_block::probe::filesystem(&reached.device)?;
+        if holds.is_none() {
+            // A partition erased whole reads as holding nothing: mounting
+            // it would fail the same way, but naming what is missing is
+            // what the person at the screen can act on -- a format brings
+            // the filesystem back.
+            anyhow::bail!(NO_FILESYSTEM);
+        }
         let entry = entries.iter().find(|e| holds.as_ref() == Some(&e.filesystem)).unwrap_or(&entries[0]);
         let checked = match entry.extras.iter().any(|e| e == "check") {
             true => Some(skyward_block::fsck::check(&reached.device, &entry.filesystem)?),

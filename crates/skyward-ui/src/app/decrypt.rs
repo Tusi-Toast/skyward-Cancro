@@ -75,6 +75,14 @@ impl App {
         self.refresh();
     }
 
+    /// The data partition holds nothing to open: it was erased whole, and a
+    /// format makes it afresh. Said apart from a failure, so the pages ask
+    /// for a format instead of saying the partition would not open.
+    pub fn data_erased(&mut self) {
+        self.state.data = Data::Erased;
+        self.refresh();
+    }
+
     /// What the user entered did not open their own files: the page asks
     /// again and says why.
     pub fn unlock_failed(&mut self, why: String, now: u64) {

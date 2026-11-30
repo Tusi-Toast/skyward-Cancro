@@ -29,8 +29,18 @@ pub fn filesystem(device: &Path) -> Result<Option<String>> {
     if let Some(named) = named(&ran.said) {
         return Ok(Some(named));
     }
-    let erofs = tools::find(DUMP_EROFS)?.run(&[path])?;
-    Ok((erofs.status == 0).then(|| EROFS.to_string()))
+    // The erofs reader only the installed system has. Where it is out of
+    // reach -- no system mounted, or one without the reader -- blkid's
+    // answer stands, however little it knows: the partition is read as
+    // holding nothing rather than the asking of tools failing the whole
+    // look, which read a discarded partition as an error.
+    match tools::find(DUMP_EROFS) {
+        Ok(tool) => {
+            let erofs = tool.run(&[path])?;
+            Ok((erofs.status == 0).then(|| EROFS.to_string()))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// The filesystem blkid names in a line such as

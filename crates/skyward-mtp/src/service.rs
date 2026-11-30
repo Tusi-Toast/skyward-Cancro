@@ -168,6 +168,10 @@ enum Ended {
 /// The thread: wait for the computer, answer it while it stays, and do what
 /// the phone asks in between, until it asks the thread to stop.
 fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
+    // The function's being offered is said once, where it comes up, and
+    // its going, once, where it went: a session that ends at once is the
+    // computer not having configured it yet, not one that let go.
+    let mut up = false;
     loop {
         if !port.enabled() && !port.wait_enabled()? {
             mail.collect();
@@ -176,13 +180,29 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
             }
             continue;
         }
-        kmsg("mtp: the function is offered to the computer")?;
+        if !up {
+            kmsg("mtp: the function is offered to the computer")?;
+            up = true;
+        }
+        let at = std::time::Instant::now();
         let ended = session(port, &mut r, &mut mail);
         r.disconnected();
         port.disconnected().context("give up what was under way")?;
         match ended? {
             Ended::Stop => return Ok(()),
-            Ended::Disconnected => kmsg("mtp: the computer let the function go")?,
+            Ended::Disconnected => {
+                // The kernel's read fails at once while the function is
+                // not configured, so a session under half a second long
+                // is no computer leaving: take the belief back and give
+                // the kernel a moment to configure it, rather than spin.
+                if at.elapsed() < std::time::Duration::from_millis(500) {
+                    port.forget_enabled();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                } else {
+                    up = false;
+                    kmsg("mtp: the computer let the function go")?;
+                }
+            }
         }
     }
 }

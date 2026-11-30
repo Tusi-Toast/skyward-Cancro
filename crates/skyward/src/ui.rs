@@ -319,15 +319,15 @@ enum PortEnd {
     Rested(Option<String>),
 }
 
-/// Partition tables that grow the system partition over cache: the cancro
-/// factory layout leaves system at 1.25 GiB, which a full system image of
-/// 1.58 GiB (LineageOS 21) cannot fit. Cache (384 MiB) sits right after
-/// system, so the new table extends system over it; userdata keeps its
-/// sectors. Written to the eMMC by [`SkywardUi::expand_system`].
-const GPT_HEAD: &[u8] = include_bytes!("../res/gpt-head.bin");
-const GPT_TAIL: &[u8] = include_bytes!("../res/gpt-tail.bin");
-/// mmcblk0 sector count: the backup GPT lives in the last 33 of them.
-const EMMC_SECTORS: u64 = 30777344;
+/// LineageOS 21's transfer list erases up to byte 3072000000, so cancro needs
+/// a 3 GB system partition. The factory table leaves it at 1.25 GiB. The old
+/// port grew it to 1.6 GiB by swallowing cache, which was still too small;
+/// [`SkywardUi::expand_system`] now edits the phone's own GPT in place, taking
+/// the extra from userdata's head. Working from the live table means every
+/// eMMC size (16 / 32 / 64 GB) is handled without a bundled table per size.
+const DISK: &str = "/dev/block/mmcblk0";
+/// Kept on the phone before a rewrite, so a bad table can be put back by hand.
+const GPT_BACKUP: &str = "/data/local/tmp/gpt-before-expand.bin";
 
 /// Stop file transfer off the pages' thread: give the function back, and
 /// put the port on adb when it is at rest.
@@ -2658,7 +2658,14 @@ impl Pages<'_> {
                     self.app.install(skyward_install::Event::Finished(failed), now);
                     self.done_with_request()?;
                 }
-                self.app.data_failed(why);
+                if skyward_crypto::data::NO_FILESYSTEM == why {
+                    // Nothing to open: the partition was erased whole. Said
+                    // as erased, so the pages ask for a format rather than
+                    // saying it would not open.
+                    self.app.data_erased();
+                } else {
+                    self.app.data_failed(why);
+                }
             }
             decrypt::Ended::Unlocked(Ok(still)) => {
                 self.closed = still;
@@ -3505,36 +3512,48 @@ impl Pages<'_> {
     /// the table anew. Refuses when it already grew (idempotent) and when
     /// the battery is too low to survive a restart.
     fn expand_system(&mut self, now: u64) -> Result<Vec<Effect>> {
-        std::fs::write("/tmp/gpt-head.bin", GPT_HEAD)?;
-        std::fs::write("/tmp/gpt-tail.bin", GPT_TAIL)?;
-        let script = format!(
-            "SIZE=$(/sbin/busybox awk '$4==\"mmcblk0p23\"{{print $3}}' /proc/partitions)\n\
-             [ \"$SIZE\" = \"1703936\" ] && {{ echo already; exit 3; }}\n\
-             CAP=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)\n\
-             [ -n \"$CAP\" ] && [ \"$CAP\" -lt 25 ] && {{ echo \"battery $CAP\"; exit 4; }}\n\
-             dd if=/tmp/gpt-head.bin of=/dev/block/mmcblk0 bs=512 conv=fsync 2>/dev/null\n\
-             dd if=/tmp/gpt-tail.bin of=/dev/block/mmcblk0 bs=512 seek={} conv=fsync 2>/dev/null\n\
-             sync\n",
-            EMMC_SECTORS - 33
-        );
-        let out = std::process::Command::new("/sbin/sh").arg("-c").arg(&script).output()?;
-        match out.status.code() {
-            Some(3) => {
-                self.app.report("扩容已生效，无需重复", now);
-                Ok(Vec::new())
-            }
-            Some(4) => {
-                self.app.report("电量不足 25%，先充电再扩容", now);
-                Ok(Vec::new())
-            }
-            Some(0) => {
-                power(Target::Recovery)?;
-                Ok(Vec::new())
-            }
-            _ => {
-                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                anyhow::bail!("扩容 system 分区失败: {why}")
-            }
+        use skyward_block::gpt;
+
+        // Battery first: a phone that dies halfway through a GPT write is a
+        // phone in 9008, and the old code checked this in a shell it swallowed.
+        let cap = std::fs::read_to_string("/sys/class/power_supply/battery/capacity")
+            .unwrap_or_default();
+        let cap = cap.trim().parse::<u32>().unwrap_or(100);
+        ensure!(cap >= 25, "电量不足 {cap}%，先充电再扩容");
+
+        let disk = Path::new(DISK);
+        let sectors = skyward_block::size_bytes(disk)? / 512;
+        let raw = gpt::read(disk)?;
+
+        // Idempotent: the plan refuses a table whose disk size disagrees, so
+        // read the live system size from the table rather than /proc, which
+        // still shows the old geometry until the next reboot.
+        let table = gpt::Table::parse(raw.clone())?;
+        let system_sectors = table.system_sectors()?;
+        if system_sectors == gpt::SYSTEM_SECTORS {
+            self.app.report("已扩容到 3GB，无需重复", now);
+            return Ok(Vec::new());
         }
+        ensure!(system_sectors < gpt::SYSTEM_SECTORS,
+            "system 已超过 3GB（{} 扇区），不改动", system_sectors);
+
+        let (primary, backup, sys_end, data_start) = gpt::plan(raw, sectors)?;
+
+        // Safety net: keep the exact table we are about to replace. The old
+        // code wrote the backup GPT with busybox dd, whose 32-bit seek fails
+        // silently past 2 GiB, so a hand-restore path is worth having.
+        std::fs::write(GPT_BACKUP, table.bytes())
+            .with_context(|| format!("back up the old GPT to {GPT_BACKUP}"))?;
+
+        gpt::write(disk, &primary, &backup, sectors)?;
+
+        // The user is warned on the confirm page that data's first ~3 GB is
+        // given up; restate it here so the consequence is not a surprise.
+        self.app.report(
+            &format!("扩容完成：system 3GB，userdata 从 {data_start} 扇区起（原有 data 内容已作废）。system 末扇区 {sys_end}。重启生效。"),
+            now,
+        );
+        power(Target::Recovery)?;
+        Ok(Vec::new())
     }
 }
