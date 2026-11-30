@@ -1,4 +1,12 @@
+![Skyward Recovery](assets/hero.jpg)
+
 # Skyward for Xiaomi Mi 4 (cancro)
+
+<p align="center">
+  <img src="assets/home.png" width="30%" alt="Home">
+  <img src="assets/settings-dark.png" width="30%" alt="Settings in dark mode">
+  <img src="assets/time-zone.png" width="30%" alt="Time zone">
+</p>
 
 Skyward is a recovery written in Rust, from scratch. This is a port for the Xiaomi Mi 4 (cancro), based on [kirklin/skyward](https://github.com/kirklin/skyward).
 
@@ -17,9 +25,13 @@ it up first.
 
 Open an encrypted data partition with the screen lock.
 
+![...](slides/en/out/03-decrypt.png)
+
 ### Installing
 
 Flash zips and images from internal storage, SD card or a computer; sparse images are expanded as they are written.
+
+![...](slides/en/out/04-install.png)
 
 Install scripts get `7za` and `zstd`, which ROMs with a super image compressed by
 zstd use to flash it, and an `unzip` whose `-p` streams the image as it reads it.
@@ -40,41 +52,61 @@ merged, super and the logical partitions in it are not flashed.
 
 Check for and install updates to the system and Skyward over Wi-Fi.
 
+![...](slides/en/out/05-updates.png)
+
 ### Backup and restore
 
 Back up and restore the system, apps and data.
+
+![...](slides/en/out/06-backup.png)
 
 ### File manager
 
 Browse, copy, rename and delete files on the phone.
 
+![...](slides/en/out/07-files.png)
+
 ### Terminal
 
 A root shell right on the phone.
+
+![...](slides/en/out/08-terminal.png)
 
 ### Connecting a computer
 
 Move files over USB and flash partitions from the computer. adb in Skyward is a root shell that needs no authorization on the phone.
 
+![...](slides/en/out/09-computer.png)
+
 ### Wiping data
 
 Every choice says what it wipes.
+
+![...](slides/en/out/10-wipe.png)
 
 ### Replacing the stock recovery
 
 Skyward does what the system asks.
 
+![...](slides/en/out/11-requests.png)
+
 ### Search
 
 Type a few letters to find a feature.
+
+![...](slides/en/out/12-search.png)
 
 ### Advanced
 
 When something breaks, fix it here first.
 
+![...](slides/en/out/13-tools.png)
+
 ### About phone
 
 Check battery health and charge cycles.
+
+![...](slides/en/out/14-specs.png)
 
 ### Other features
 
@@ -88,6 +120,8 @@ Check battery health and charge cycles.
 ### Without a system
 
 Skyward starts even when there is no bootable system installed.
+
+![...](slides/en/out/15-no-system.png)
 
 ## Installing Skyward
 
