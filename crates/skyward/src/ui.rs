@@ -497,6 +497,24 @@ fn magisk_companion(zip: &Path) -> Option<String> {
     })
 }
 
+/// The Magisk app, for the user to install once the phone has started:
+/// copied into Download of the shared storage. It is deliberately NOT put
+/// into the system's privileged apps — a read-write mount of the system
+/// partition is what damaged cancro's no-journal system ext4. Gives the
+/// app's file name, and `true` for it waits in Download.
+fn install_magisk_app(apk: &Path) -> Result<(String, bool)> {
+    let at = Path::new(skyward_crypto::data::SDCARD).join("Download");
+    std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+    let name = apk
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{n}.apk"))
+        .context("the APK has no name")?;
+    let out = at.join(&name);
+    std::fs::copy(apk, &out).with_context(|| format!("copy {} to {}", apk.display(), out.display()))?;
+    Ok((name, true))
+}
+
 /// The version a Magisk file is named after: `31.1` of `Magisk-v31.1.zip`,
 /// `30.7` of `Magisk-v30.7 (1).APK`. `(0, 0)` when the name holds none.
 fn magisk_version(path: &Path) -> (u32, u32) {
@@ -2194,14 +2212,18 @@ impl Pages<'_> {
                 self.installer = None;
                 self.sideloading = false;
                 // A Magisk zip was flashed: once its boot patch succeeded,
-                // put its companion app into the system too. The app's result
-                // becomes the page's ending, so the user sees one complete
-                // install rather than the flash and the app as two jobs.
+                // its companion app goes into Download, for the user to
+                // install once the phone has started. It is NOT put into
+                // the system's privileged apps: that read-write mount is
+                // what damaged cancro's no-journal system ext4. The app's
+                // result becomes the page's ending, so the user sees one
+                // complete install rather than the flash and the app as
+                // two jobs.
                 if let Some(apk) = self.magisk_app.take()
                     && installed
                     && Path::new(&apk).is_file()
                 {
-                    match skyward_install::app::install(Path::new(&apk), skyward_crypto::data::SDCARD) {
+                    match install_magisk_app(Path::new(&apk)) {
                         Ok((name, downloaded)) => self.app.install(
                             skyward_install::Event::Finished(skyward_install::Outcome::AppInstalled { name, downloaded }),
                             now,
@@ -2867,9 +2889,11 @@ impl Pages<'_> {
                 if self.may_install(now)? {
                     let apk = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"));
                     if apk {
-                        // An APK picked on its own: put it in the system.
+                        // An APK picked on its own: Download, for the user
+                        // to install once the phone has started. Never the
+                        // system: see install_magisk_app.
                         self.one_click(
-                            skyward_install::app::install(Path::new(&path), skyward_crypto::data::SDCARD),
+                            install_magisk_app(Path::new(&path)),
                             |(name, downloaded)| skyward_install::Outcome::AppInstalled { name, downloaded },
                             now,
                         );
@@ -2890,7 +2914,7 @@ impl Pages<'_> {
                             // worth installing; nothing at all is not.
                             if let Some(app) = app {
                                 self.one_click(
-                                    skyward_install::app::install(Path::new(&app), skyward_crypto::data::SDCARD),
+                                    install_magisk_app(Path::new(&app)),
                                     |(name, downloaded)| skyward_install::Outcome::AppInstalled { name, downloaded },
                                     now,
                                 );
