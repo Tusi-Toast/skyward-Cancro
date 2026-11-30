@@ -1,50 +1,123 @@
 # Skyward for Xiaomi Mi 4 (cancro)
 
-基于 [Skyward](https://github.com/kirklin/skyward) 的第三方 Recovery 移植版，GPL-3.0 开源。
+Skyward is a recovery written in Rust, from scratch. This is a port for the Xiaomi Mi 4 (cancro), based on [kirklin/skyward](https://github.com/kirklin/skyward).
 
-## 功能
 
-- **一键扩容 System 到 3GB**：运行时读取手机真实 GPT 生成新分区表，16/32/64GB eMMC 通用；扩容前自动把原表备份到 `/data/local/tmp/gpt-before-expand.bin`
-- 简体 / 繁体中文界面
-- 文件传输（MTP，cancro 3.4 内核适配）
-- 备份、擦除、刷入、文件管理、终端等 Recovery 常用功能
+## Features
 
-## 刷入
+### Expanding system
 
-手机进 fastboot，执行：
+Grow the system partition to 3 GB from within Skyward. The table is built from
+the phone's own GPT at run time, so it works on 16, 32 and 64 GB eMMC sizes; the
+old table is saved to `/data/local/tmp/gpt-before-expand.bin` first. Expanding
+moves the start of userdata, so everything on the data partition is lost — back
+it up first.
 
-```bash
+### Decryption
+
+Open an encrypted data partition with the screen lock.
+
+### Installing
+
+Flash zips and images from internal storage, SD card or a computer; sparse images are expanded as they are written.
+
+Install scripts get `7za` and `zstd`, which ROMs with a super image compressed by
+zstd use to flash it, and an `unzip` whose `-p` streams the image as it reads it.
+They also get `avbctl` and `resetprop`, to turn off verified boot's checks and to
+read and set properties.
+
+A partition image is told by what it holds. Images of boot, init_boot,
+vendor_boot, recovery, dtbo, vbmeta and of a whole super each go to their own
+partition. One that holds an erofs, ext4 or f2fs filesystem goes to any logical
+partition the running slot has in super, which is first made as large as the
+image, as fastbootd makes it. An image that tells nothing of itself goes to the
+partition its file is named after, as `modem.img` goes to modem, where the phone
+has that partition in both slots or as a logical one in super. An image in the
+sparse format is expanded as it is written. While a system update waits to be
+merged, super and the logical partitions in it are not flashed.
+
+### Online updates
+
+Check for and install updates to the system and Skyward over Wi-Fi.
+
+### Backup and restore
+
+Back up and restore the system, apps and data.
+
+### File manager
+
+Browse, copy, rename and delete files on the phone.
+
+### Terminal
+
+A root shell right on the phone.
+
+### Connecting a computer
+
+Move files over USB and flash partitions from the computer. adb in Skyward is a root shell that needs no authorization on the phone.
+
+### Wiping data
+
+Every choice says what it wipes.
+
+### Replacing the stock recovery
+
+Skyward does what the system asks.
+
+### Search
+
+Type a few letters to find a feature.
+
+### Advanced
+
+When something breaks, fix it here first.
+
+### About phone
+
+Check battery health and charge cycles.
+
+### Other features
+
+- Reboot to system, recovery, fastboot, bootloader or EDL, and switch slots
+- Light and dark themes
+- 15 languages: 简体中文, 繁體中文, English, Türkçe, Русский, Українська, Español,
+  Português (Brasil), Bahasa Indonesia, Tiếng Việt, Deutsch, Français, Italiano,
+  Polski and 日本語. Skyward starts in the system's language where it speaks it,
+  and in English otherwise
+
+### Without a system
+
+Skyward starts even when there is no bootable system installed.
+
+## Installing Skyward
+
+Flash the image in fastboot mode:
+
+```sh
 fastboot flash recovery skyward-cancro.img
+fastboot reboot recovery
 ```
 
-然后进 Recovery 即可使用。
+adb in Skyward is a root shell that needs no authorization on the phone: anyone
+with the phone and a cable can reach its storage while it is in recovery.
 
-## ⚠️ 关于扩容
+## Building
 
-- **扩容会清空 data 分区里的所有资料**（照片、应用、文件），操作前请备份。userdata 起点会改变，旧数据无法保留。
-- 只有需要大体积 system 镜像时才扩容；原厂 1.25GB 分区装不下的镜像才需要。
-- 扩容前请把手机充到 25% 以上。
-- 原分区表会自动备份到 `/data/local/tmp/gpt-before-expand.bin`，需要时可手动恢复。
+This is a fork of [kirklin/skyward](https://github.com/kirklin/skyward); the
+`main` branch keeps upstream as-is, and the cancro port lives in `cancro-port`.
+Build with the version of Rust that `rust-toolchain.toml` names, targeting
+`armv7-linux-androideabi` with the Android NDK r27c:
 
-## 救砖
-
-刷机有风险。万一变砖，用 MiFlash 线刷 MIUI 9 出厂包即可恢复分区表。
-
-## 文件
-
-- `skyward-cancro.img` — Recovery 镜像（16MB，刷入 recovery 分区）
-- `crates/` — 完整源码（本仓库即为源码仓库，默认分支 `cancro-port`）
-
-## 源码
-
-本仓库是 Skyward 的 fork，`main` 分支保持上游原样，移植改动在 `cancro-port` 分支。按 Skyward 的标准方式编译：
-
-```bash
-cargo build --release --target armv7-linux-androideabi -p skyward
+```sh
+cargo +1.100.0-x86_64-pc-windows-gnu build --release --target armv7-linux-androideabi -p skyward
 ```
 
-设备配置在 `devices/cancro.toml`。
+The device config is `devices/cancro.toml`.
 
-## 许可
+Each language's texts are one file in `crates/skyward-ui/locales`. `en.toml` is
+the reference. The build reads every file and stops on a text that is missing or
+that names a value in braces the English text does not.
 
-GPL-3.0-or-later，详见 `LICENSE`。本移植版的改动同样遵循此许可。
+## License
+
+[GPL-3.0-or-later](LICENSE)
