@@ -2895,9 +2895,23 @@ impl Pages<'_> {
                                     now,
                                 );
                             } else {
-                                return Err(anyhow!("internal storage holds no Magisk package"));
+                                return Err(anyhow!(
+                                    "内置存储（或 Download）里没有 Magisk 安装包 — \
+                                     put a Magisk-vX.X.zip in internal storage or Download first"
+                                ));
                             }
                             return Ok(Vec::new());
+                        };
+                        // The install script goes over the package several
+                        // times (Magisk's unpacks busybox per ABI), every
+                        // pass over the data partition's storage. A copy in
+                        // tmpfs makes those passes fast and keeps the script
+                        // reading when the data partition has just been
+                        // wiped and is slow to answer.
+                        let staged = zip.file_name().map(|n| Path::new("/tmp").join(n));
+                        let zip = match staged.as_ref().map(|s| std::fs::copy(&zip, s)) {
+                            Some(Ok(_)) => staged.expect("the copy named its target"),
+                            _ => zip,
                         };
                         if let Some(name) = zip.file_name() {
                             self.app.name_package(name.to_string_lossy().into_owned());

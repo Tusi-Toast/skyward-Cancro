@@ -1017,16 +1017,27 @@ fn extract_script() -> Result<()> {
 }
 
 /// Give scripts written for other recoveries the shell they start with.
+/// A ramdisk without /system/bin/sh (the cancro pack) gets it linked to the
+/// recovery's own busybox, for the `#!/system/bin/sh` shebangs and the
+/// sub-scripts that name it.
 fn shell_at_sbin() -> Result<()> {
     let link = Path::new(SBIN_SHELL);
     match fs::symlink_metadata(link) {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let dir = link.parent().expect("the link is in a folder");
+            fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+            symlink(SHELL, link).with_context(|| format!("link {SBIN_SHELL} to {SHELL}"))?;
+        }
         Err(e) => return Err(e).with_context(|| format!("look at {SBIN_SHELL}")),
     }
-    let dir = link.parent().expect("the link is in a folder");
-    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    symlink(SHELL, link).with_context(|| format!("link {SBIN_SHELL} to {SHELL}"))
+    let system = Path::new(SHELL);
+    if !system.exists() {
+        let dir = system.parent().expect("the shell's path has a folder");
+        fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+        symlink(SBIN_SHELL, system).with_context(|| format!("link {SHELL} to {SBIN_SHELL}"))?;
+    }
+    Ok(())
 }
 
 /// A line one of the install script's outputs gave.
