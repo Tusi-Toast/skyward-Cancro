@@ -22,7 +22,7 @@ use crate::theme::Theme;
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-11-30 19:15";
+const BUILD_TIME: &str = "2026-11-30 19:40";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};
@@ -807,8 +807,10 @@ pub fn specs(cx: &Ctx) -> Frame {
     grid.push(Spec { icon: Outline::Tag, label: l.pick(texts::specs::CODENAME), value: i.codename.clone() });
     let mut y = widgets::spec_grid(&mut c, t, f, top, &grid);
 
-    let os_version_text = i.os_version.as_ref().map(|v| format!("MoKee A10 {v}"));
-    if let Some(v) = &os_version_text {
+    // The ROM's own version line, as skyward-info read it from the
+    // installed system: `LineageOS 21.0-…`, `MIUI V9…`, `MoKee …` — no
+    // name is made up here.
+    if let Some(v) = &i.os_version {
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::OS_VERSION), v.clone())]);
     }
     if let Some(r) = &i.android {

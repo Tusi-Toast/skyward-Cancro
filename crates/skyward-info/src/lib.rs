@@ -190,6 +190,12 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
 /// prop is what says it; MoKee likewise. ROMs that say it themselves
 /// (LineageOS, and the rest) pass the string through as it stands.
 fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
+    // A ROM that names itself in a prop of its own wins over the generic
+    // version line: LineageOS's incremental (`261010`) carries no `LineageOS`
+    // — the lineage version prop says `21.0-20261024-UNOFFICIAL-cancro`.
+    if let Some(lineage) = system.get("ro.lineage.version") {
+        return Some(format!("LineageOS {lineage}"));
+    }
     let raw = system.get(&cfg.device.os_version_prop)?;
     if system.get("ro.miui.ui.version.name").is_some() {
         Some(format!("MIUI {raw}"))

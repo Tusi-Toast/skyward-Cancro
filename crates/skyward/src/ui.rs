@@ -2250,7 +2250,7 @@ impl Pages<'_> {
                 }
                 if wipe_after {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(factory_reset(&mut self.app, false, false, None)?);
+                    self.eraser = Some(factory_reset(&mut self.app, false, false, Some("ext4".into()))?);
                     self.erase_leaves = leaves;
                 } else if cache_after && self.app.state.cache_partition {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
@@ -3171,7 +3171,7 @@ impl Pages<'_> {
         if !withhold(&mut self.transfer, &mut self.app, now)? {
             return Ok(());
         }
-        self.eraser = Some(factory_reset(&mut self.app, self.request.keep_memtag_mode, true, None)?);
+        self.eraser = Some(factory_reset(&mut self.app, self.request.keep_memtag_mode, true, Some("ext4".into()))?);
         self.erase_leaves = true;
         Ok(())
     }
@@ -3190,7 +3190,12 @@ impl Pages<'_> {
         }
         self.erase_leaves = false;
         if chosen.contains(&Wipe::All) {
-            self.eraser = Some(factory_reset(&mut self.app, false, false, None)?);
+            // The data partition is made afresh as ext4, as Android's own
+            // recovery does on --wipe_data. Left discarded-whole without a
+            // filesystem, a system that was to make it afresh itself may
+            // not: a wiped data without one had LineageOS 21 on cancro
+            // stuck at the splash, never reaching its own formatting.
+            self.eraser = Some(factory_reset(&mut self.app, false, false, Some("ext4".into()))?);
         } else if chosen.iter().any(|&w| w != Wipe::Cache) && self.app.state.data == Data::Erased {
             self.app.erase_started(false, false, Vec::new());
             self.app.erase_ended(Err(EraseStop::Erased), now);
