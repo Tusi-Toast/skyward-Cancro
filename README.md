@@ -125,10 +125,17 @@ Skyward starts even when there is no bootable system installed.
 
 ## Known issues
 
-- **Install Magisk** freezes and then restarts Skyward. Until this is fixed,
-  flash Magisk as a zip from **Install** instead, or install Magisk from the
-  system.
-- The **Terminal** does not accept keyboard input yet.
+- The **Install Magisk** one-click row is removed (2026-11-30, v139). Its
+  error path could panic the draw loop and restart Skyward, and its app
+  install wrote into the system partition, which corrupted this device's
+  no-journal system ext4. Flash a Magisk zip from **Install** instead — boot
+  is patched as usual — and install the Magisk app by hand afterwards (the
+  APK waits in **Download**, or `adb install Magisk-v30.7.apk`).
+- A wipe no longer leaves data as a blank partition: it is made afresh as
+  ext4 (2026-11-30, v138). A discarded-whole data had LineageOS 21 stuck at
+  the splash, never reaching its own formatting.
+- The installed ROM is shown by its own props (`LineageOS 21.0-…`, `MIUI …`,
+  `MoKee …`); the specs page no longer hardcodes a name (v138).
 
 ## Installing Skyward
 
