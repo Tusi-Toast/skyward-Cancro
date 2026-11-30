@@ -22,7 +22,7 @@ use crate::theme::Theme;
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-11-30 19:40";
+const BUILD_TIME: &str = "2026-11-30 20:10";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};
@@ -1071,23 +1071,20 @@ pub fn install(cx: &Ctx) -> Frame {
     let methods = widgets::list(&mut c, t, f, y, &rows);
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
     let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
-    // One row does the whole of Magisk: pick a Magisk zip once, and it is
-    // flashed (its script patches boot) and its app put into the system
-    // partition afterwards; pick the APK on its own and it is put there too.
-    // No second pick, no guessing which of two rows a file belongs to.
-    let (magisk_row, magisk_act) =
-        one_click_row(cx, l.among("一键安装 Magisk", "一鍵安裝 Magisk", "Install Magisk"), Icon::Install, BLUE, InstallAs::Magisk);
-    let one_click = widgets::list(&mut c, t, f, methods.bottom + t.m.card_gap, &[magisk_row]);
-    out.extend(hits(&one_click.rows, &[magisk_act]));
+    // The one-click Magisk row is gone on purpose: on cancro its error
+    // path and its system write both ended badly (a corrupted system ext4,
+    // a panic-looping draw), and a Magisk zip flashes fine from the plain
+    // storage rows. A Magisk app, once a zip has been flashed, is copied
+    // into Download for the user to install in the system.
     let y = widgets::footnote(
         &mut c,
         t,
         f,
-        one_click.bottom,
+        methods.bottom,
         &l.among(
-            "选 Magisk 的 zip：自动卡刷（修补 boot），再把同名 apk 装进系统，重启后打开它管理模块。也可直接选 apk 单独安装。",
-            "選 Magisk 的 zip：自動卡刷（修補 boot），再把同名 apk 裝進系統，重啟後打開它管理模組。也可直接選 apk 單獨安裝。",
-            "Pick a Magisk zip: it is flashed (boot patched) and its app put into the system; open it after the phone restarts. An APK on its own is installed too.",
+            "选刷机包：从内置存储、U 盘选择，或电脑 adb 线刷。装 Magisk：把 Magisk 的 zip 放进内置存储后从这里选它卡刷。",
+            "選刷機包：從內建儲存、USB 碟選擇，或電腦 adb 線刷。裝 Magisk：把 Magisk 的 zip 放進內建儲存後從這裡選它卡刷。",
+            "Pick a package from storage or a USB drive, or sideload it from the computer. For Magisk, put its zip in storage and pick it here.",
         ),
     );
     // A phone that can hold a second system installs one from here too.

@@ -192,9 +192,12 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
 fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
     // A ROM that names itself in a prop of its own wins over the generic
     // version line: LineageOS's incremental (`261010`) carries no `LineageOS`
-    // — the lineage version prop says `21.0-20261024-UNOFFICIAL-cancro`.
+    // — the lineage version prop says `21.0-20261024-UNOFFICIAL-cancro`, of
+    // which the display keeps the first two segments (`21.0-20261024`); the
+    // whole string is too long for the version card to draw.
     if let Some(lineage) = system.get("ro.lineage.version") {
-        return Some(format!("LineageOS {lineage}"));
+        let short = lineage.split('-').take(2).collect::<Vec<_>>().join("-");
+        return Some(format!("LineageOS {short}"));
     }
     let raw = system.get(&cfg.device.os_version_prop)?;
     if system.get("ro.miui.ui.version.name").is_some() {
