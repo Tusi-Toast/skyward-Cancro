@@ -123,6 +123,13 @@ Skyward starts even when there is no bootable system installed.
 
 ![...](slides/en/out/15-no-system.png)
 
+## Known issues
+
+- **Install Magisk** freezes and then restarts Skyward. Until this is fixed,
+  flash Magisk as a zip from **Install** instead, or install Magisk from the
+  system.
+- The **Terminal** does not accept keyboard input yet.
+
 ## Installing Skyward
 
 Flash the image in fastboot mode:
