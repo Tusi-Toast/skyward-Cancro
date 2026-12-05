@@ -1985,6 +1985,19 @@ pub fn confirm(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, label: &str, dang
     Rect::new(x, top, w, h)
 }
 
+/// The countdown under a swipe-to-confirm bar while the power key is held:
+/// `3S`, `2S`, `1S`. Draws nothing when there is no hold in progress.
+pub fn hold_countdown(c: &mut Canvas, t: &Theme, f: &Fonts, track: Rect, seconds: u8) {
+    if seconds == 0 {
+        return;
+    }
+    let label = format!("{seconds}S");
+    let m = &t.m;
+    // At the bar's left end, just above it: below the bar is the panel's
+    // bottom edge and the note, so the count was cut off there.
+    c.text_center_in(&f.heading, &label, track.x + m.dp(34.0), track.y - m.dp(12.0), m.row_title_px, t.pal.subtitle, m.dp(68.0));
+}
+
 pub fn progress_bar(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, value: f32) {
     let m = &t.m;
     let h = m.dp(6.0);

@@ -182,7 +182,13 @@ fn show_owner_storage() -> Result<()> {
     // Older ramdisks (cancro's generation) have no /sdcard directory for
     // the bind mount, so make it before bind(2) is asked to use it.
     std::fs::create_dir_all(at).with_context(|| format!("make {SDCARD}"))?;
-    mount::bind(&Path::new(SHARED_STORAGE).join(OWNER.to_string()), at)
+    // The folder bound there must exist too. A data partition made afresh
+    // (a format after a wipe, or the first start after installing a system)
+    // has no /data/media/0 yet, and bind(2) fails without it: file transfer
+    // then showed an empty storage nothing could be copied into.
+    let owner = Path::new(SHARED_STORAGE).join(OWNER.to_string());
+    std::fs::create_dir_all(&owner).with_context(|| format!("make {}", owner.display()))?;
+    mount::bind(&owner, at)
 }
 
 /// Close what opening the partition opened, where the recovery opened it:
@@ -235,13 +241,13 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     };
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and
-    // nobody's own files stay closed. The owner's shared storage shows
-    // once the system has made it, which it has not on a partition made
-    // afresh that the phone has not started from yet.
+    // nobody's own files stay closed. The owner's shared storage is shown
+    // whether or not the system has made it yet: a data partition made
+    // afresh (a wipe, or the first start after a new system) has no
+    // /data/media/0, and leaving /sdcard as the ramdisk's empty folder made
+    // file transfer show an empty storage that copies went nowhere into.
     if !encryption::files(&entries) {
-        if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
-            show_owner_storage()?;
-        }
+        show_owner_storage()?;
         return Ok(Opening { mounted, closed: Vec::new() });
     }
     let service = key_service(keys)?;

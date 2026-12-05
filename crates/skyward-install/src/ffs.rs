@@ -6,12 +6,13 @@
 use crate::adb::Link;
 use anyhow::{bail, ensure, Context, Result};
 use skyward_sys::set_prop;
-use skyward_sys::usb::{resting, set};
-use std::fs::{File, OpenOptions};
+use skyward_sys::usb::{resting, set, switch};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,16 +28,21 @@ const EP_IN: &str = "/dev/usb-ffs/adb/ep2";
 /// How long init gets to carry out a change of USB configuration.
 const SWITCH: Duration = Duration::from_secs(10);
 
+/// The USB configuration that hands Skyward the adb function for sideload:
+/// init rebuilds the FunctionFS instance and leaves the port disabled.
+const SIDELOAD: &str = "sideload";
+
 // From linux/usb/functionfs.h and linux/usb/ch9.h.
-const DESCRIPTORS_MAGIC_V2: u32 = 3;
+//
+// This kernel is 3.4 (cancro), which only knows the original descriptors
+// header: magic 1, then the full-speed and high-speed descriptor counts and
+// the descriptors themselves. The V2 header (magic 3, with super-speed and
+// MS OS descriptors) arrived with 3.8; a 3.4 kernel answers a V2 blob with
+// EINVAL, which is what every sideload attempt before v145 ran into.
+const DESCRIPTORS_MAGIC: u32 = 1;
 const STRINGS_MAGIC: u32 = 2;
-const HAS_FS_DESC: u32 = 1;
-const HAS_HS_DESC: u32 = 2;
-const HAS_SS_DESC: u32 = 4;
-const HAS_MS_OS_DESC: u32 = 8;
 const DT_INTERFACE: u8 = 4;
 const DT_ENDPOINT: u8 = 5;
-const DT_SS_ENDPOINT_COMP: u8 = 0x30;
 const DIR_IN: u8 = 0x80;
 const XFER_BULK: u8 = 2;
 
@@ -79,16 +85,6 @@ struct EndpointDesc {
 
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
-struct SsCompanionDesc {
-    length: u8,
-    descriptor_type: u8,
-    max_burst: u8,
-    attributes: u8,
-    bytes_per_interval: U16,
-}
-
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
 struct Function {
     interface: InterfaceDesc,
     source: EndpointDesc,
@@ -97,65 +93,13 @@ struct Function {
 
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
-struct SsFunction {
-    interface: InterfaceDesc,
-    source: EndpointDesc,
-    source_comp: SsCompanionDesc,
-    sink: EndpointDesc,
-    sink_comp: SsCompanionDesc,
-}
-
-/// usb_os_desc_header; `count` is bCount and its reserved byte, or wCount.
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct OsDescHeader {
-    interface: u8,
-    length: U32,
-    bcd_version: U16,
-    index: U16,
-    count: U16,
-}
-
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct ExtCompatDesc {
-    first_interface_number: u8,
-    reserved1: u8,
-    compatible_id: [u8; 8],
-    sub_compatible_id: [u8; 8],
-    reserved2: [u8; 6],
-}
-
-/// The DeviceInterfaceGUID property Windows finds adb's driver by. The
-/// kernel takes the name and value in ASCII and widens them itself.
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct ExtPropDesc {
-    size: U32,
-    data_type: U32,
-    name_length: U16,
-    name: [u8; 20],
-    data_length: U32,
-    data: [u8; 39],
-}
-
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
 struct Descriptors {
     magic: U32,
     length: U32,
-    flags: U32,
     fs_count: U32,
     hs_count: U32,
-    ss_count: U32,
-    os_count: U32,
     fs: Function,
     hs: Function,
-    ss: SsFunction,
-    compat_header: OsDescHeader,
-    compat: ExtCompatDesc,
-    prop_header: OsDescHeader,
-    prop: ExtPropDesc,
 }
 
 #[derive(IntoBytes, Immutable)]
@@ -166,7 +110,8 @@ struct Strings {
     str_count: U32,
     lang_count: U32,
     lang: U16,
-    interface: [u8; 14],
+    text_length: U16,
+    text: [u8; 26],
 }
 
 /// usb_functionfs_event: the setup packet, then the event's type.
@@ -183,8 +128,8 @@ struct Event {
 }
 
 // The sizes the kernel's own definitions come to.
-const _: () = assert!(size_of::<Descriptors>() == 228);
-const _: () = assert!(size_of::<Strings>() == 32);
+const _: () = assert!(size_of::<Descriptors>() == 62);
+const _: () = assert!(size_of::<Strings>() == 46);
 const _: () = assert!(size_of::<Event>() == 12);
 
 fn interface() -> InterfaceDesc {
@@ -216,74 +161,35 @@ fn function(max_packet_size: u16) -> Function {
     Function { interface: interface(), source: endpoint(1, max_packet_size), sink: endpoint(2 | DIR_IN, max_packet_size) }
 }
 
-fn companion() -> SsCompanionDesc {
-    SsCompanionDesc { length: 6, descriptor_type: DT_SS_ENDPOINT_COMP, max_burst: 4, attributes: 0, bytes_per_interval: U16::new(0) }
+fn descriptors() -> Vec<u8> {
+    let fs = function(64).as_bytes().to_vec();
+    let hs = function(512).as_bytes().to_vec();
+    let mut blob = Vec::with_capacity(16 + fs.len() + hs.len());
+    blob.extend_from_slice(&DESCRIPTORS_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&(16u32 + fs.len() as u32 + hs.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&3u32.to_le_bytes());
+    blob.extend_from_slice(&3u32.to_le_bytes());
+    blob.extend_from_slice(&fs);
+    blob.extend_from_slice(&hs);
+    blob
 }
 
-fn descriptors() -> Descriptors {
-    let mut name = [0u8; 20];
-    name[..19].copy_from_slice(b"DeviceInterfaceGUID");
-    let mut data = [0u8; 39];
-    data[..38].copy_from_slice(b"{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}");
-    let prop = ExtPropDesc {
-        size: U32::new(size_of::<ExtPropDesc>() as u32),
-        data_type: U32::new(1),
-        name_length: U16::new(20),
-        name,
-        data_length: U32::new(39),
-        data,
-    };
-    Descriptors {
-        magic: U32::new(DESCRIPTORS_MAGIC_V2),
-        length: U32::new(size_of::<Descriptors>() as u32),
-        flags: U32::new(HAS_FS_DESC | HAS_HS_DESC | HAS_SS_DESC | HAS_MS_OS_DESC),
-        fs_count: U32::new(3),
-        hs_count: U32::new(3),
-        ss_count: U32::new(5),
-        os_count: U32::new(2),
-        fs: function(64),
-        hs: function(512),
-        ss: SsFunction {
-            interface: interface(),
-            source: endpoint(1, 1024),
-            source_comp: companion(),
-            sink: endpoint(2 | DIR_IN, 1024),
-            sink_comp: companion(),
-        },
-        compat_header: OsDescHeader {
-            interface: 0,
-            length: U32::new((size_of::<OsDescHeader>() + size_of::<ExtCompatDesc>()) as u32),
-            bcd_version: U16::new(1),
-            index: U16::new(4),
-            count: U16::new(1),
-        },
-        compat: ExtCompatDesc {
-            first_interface_number: 0,
-            reserved1: 1,
-            compatible_id: *b"WINUSB\0\0",
-            sub_compatible_id: [0; 8],
-            reserved2: [0; 6],
-        },
-        prop_header: OsDescHeader {
-            interface: 0,
-            length: U32::new((size_of::<OsDescHeader>() + size_of::<ExtPropDesc>()) as u32),
-            bcd_version: U16::new(1),
-            index: U16::new(5),
-            count: U16::new(1),
-        },
-        prop,
-    }
-}
-
-fn strings() -> Strings {
-    Strings {
-        magic: U32::new(STRINGS_MAGIC),
-        length: U32::new(size_of::<Strings>() as u32),
-        str_count: U32::new(1),
-        lang_count: U32::new(1),
-        lang: U16::new(0x0409),
-        interface: *b"ADB Interface\0",
-    }
+fn strings() -> Vec<u8> {
+    // 3.4's __ffs_data_got_strings takes each string as a NUL-terminated
+    // byte string and finds the end with strnlen — not the UTF-16 with a
+    // 16-bit length that later kernels use. The block is the 16-byte header,
+    // the language id, then `str_count` such strings, with nothing after
+    // the last NUL (`if (unlikely(len)) goto error`). `length` must equal
+    // the number of bytes written in this one call.
+    let name = b"ADB Interface\0";
+    let mut blob = Vec::with_capacity(18 + name.len());
+    blob.extend_from_slice(&STRINGS_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&(18u32 + name.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&0x0409u16.to_le_bytes());
+    blob.extend_from_slice(name);
+    blob
 }
 
 /// What the endpoints' users and the control thread share.
@@ -405,7 +311,10 @@ impl Link for Endpoints {
 /// computer's control requests there.
 pub struct Usb {
     stop: Option<OwnedFd>,
-    control: Option<JoinHandle<Result<()>>>,
+    control: Option<JoinHandle<()>>,
+    /// What the control thread said when it was done, for stopping it
+    /// without waiting on a thread that will not end.
+    done: mpsc::Receiver<Result<()>>,
 }
 
 impl Usb {
@@ -413,18 +322,31 @@ impl Usb {
     /// `shared` is how the endpoints' users are told to stop waiting. If
     /// that fails, the port goes back to what it offers at rest before the
     /// error is returned.
+    ///
+    /// The 3.4 kernel has one FunctionFS instance and adbd has written into
+    /// it. Going to `config=none` only writes enable 0 and stops adbd: the
+    /// instance stays bound with adbd's descriptors still in ep0, so writing
+    /// ours is refused with EINVAL. The `sideload` handler in
+    /// init.recovery.usb.rc rebuilds the instance (enable 0, aliases adb,
+    /// functions adb, enable 1) without starting adbd, which leaves a fresh,
+    /// empty ep0; this only has to ask for that configuration and wait for
+    /// the port to say it is in place.
     pub fn open(shared: Arc<Shared>) -> Result<(Usb, Endpoints)> {
-        set("none", SWITCH)?;
-        Usb::take(shared).or_else(|e| {
+        let taken = switch(SIDELOAD, SWITCH).and_then(|()| Usb::take(shared));
+        taken.or_else(|e| {
             set(resting(), SWITCH).with_context(|| format!("after {e:#}"))?;
             Err(e)
         })
     }
 
     fn take(shared: Arc<Shared>) -> Result<(Usb, Endpoints)> {
-        let ep0 = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(EP0).context("open ep0")?;
-        (&ep0).write_all(descriptors().as_bytes()).context("write the USB descriptors")?;
-        (&ep0).write_all(strings().as_bytes()).context("write the USB strings")?;
+        // Nonblocking: the port can be taken away while an answer is owed
+        // or asked for, and a blocking read or write there would hold this
+        // thread for good — the very hang that kept the page on the
+        // installing one and the port away from adb.
+        let ep0 = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK).open(EP0).context("open ep0")?;
+        (&ep0).write_all(&descriptors()).context("write the USB descriptors")?;
+        (&ep0).write_all(&strings()).context("write the USB strings")?;
         let out = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -442,14 +364,22 @@ impl Usb {
         }
         let (stop_read, stop) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
         let answering = shared.clone();
+        let (done, done_rx) = mpsc::channel();
         let control = thread::Builder::new()
             .name("sideload-usb".into())
-            .spawn(move || answer(&ep0, &stop_read, &answering))
+            .spawn(move || {
+                let answered = answer(&ep0, &stop_read, &answering);
+                let _ = done.send(answered);
+            })
             .context("start the USB control thread")?;
-        let usb = Usb { stop: Some(stop), control: Some(control) };
+        let usb = Usb { stop: Some(stop), control: Some(control), done: done_rx };
 
+        // The rc's sideload handler rebuilt the function and left the port
+        // disabled, so the computer has not seen it yet. With the descriptors
+        // in ep0 and the control thread answering, opening the port is what
+        // lets it enumerate as a device that has descriptors from the start.
         set_prop("sys.usb.ffs.ready", "1")?;
-        set("sideload", SWITCH)?;
+        fs::write("/sys/class/android_usb/android0/enable", b"1").context("open the port for sideload")?;
         Ok((usb, Endpoints { out, inn, shared }))
     }
 
@@ -458,18 +388,37 @@ impl Usb {
     /// error from the control thread is returned.
     pub fn close(mut self, endpoints: Endpoints) -> Result<()> {
         set("none", SWITCH)?;
+        crate::run::mark("the port went quiet");
         drop(endpoints);
         let answered = self.stop_control();
+        crate::run::mark("the control thread is out");
         drop(self);
         set(resting(), SWITCH)?;
+        crate::run::mark("the port is back");
         answered
     }
 
-    /// Closing the pipe's write end stops the control thread.
+    /// Closing the pipe's write end stops the control thread. Its every
+    /// wait keeps an eye on the pipe now, so it leaves on its own; still,
+    /// a thread that will not stop must not hold the installer — and with
+    /// it the whole page and the port — hostage: past this long it is left
+    /// to end on its own and the port goes back regardless.
+    const STOP_AFTER: Duration = Duration::from_secs(3);
+
     fn stop_control(&mut self) -> Result<()> {
         drop(self.stop.take());
         match self.control.take() {
-            Some(control) => control.join().expect("the USB control thread does not panic"),
+            Some(control) => match self.done.recv_timeout(Self::STOP_AFTER) {
+                Ok(answered) => {
+                    let _ = control.join();
+                    answered
+                }
+                Err(_) => {
+                    let _ = skyward_sys::kmsg("install: the USB control thread would not stop; it is left to end on its own");
+                    std::mem::forget(control);
+                    Ok(())
+                }
+            },
             None => Ok(()),
         }
     }
@@ -482,28 +431,22 @@ impl Drop for Usb {
 }
 
 /// Answer the computer's control requests on ep0 and follow whether the
-/// function is configured, until the stop pipe closes.
+/// function is configured, until the stop pipe closes. ep0 is nonblocking,
+/// and every wait for it keeps an eye on the stop pipe in rounds: a port
+/// taken away or a computer gone for good may leave an answer owed that
+/// will never be taken, and none of that may hold this thread for good —
+/// the installer has the page and the port to hand back.
 fn answer(ep0: &File, stop: &OwnedFd, shared: &Shared) -> Result<()> {
     let mut event = [0u8; size_of::<Event>()];
     loop {
-        let mut fds = [
-            libc::pollfd { fd: ep0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-        ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e).context("wait for USB control events");
-        }
-        if fds[1].revents != 0 {
+        if !ep0_ready(ep0, stop, libc::POLLIN)? {
             return Ok(());
         }
-        if fds[0].revents & libc::POLLIN == 0 {
-            bail!("ep0 reported {:#x}", fds[0].revents);
-        }
-        let n = { ep0 }.read(&mut event).context("read a USB control event")?;
+        let n = match { ep0 }.read(&mut event) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("read a USB control event"),
+        };
         ensure!(n == event.len(), "a USB control event of {n} bytes");
         let ev = Event::read_from_bytes(&event).expect("the buffer is one event");
         match ev.kind {
@@ -511,14 +454,60 @@ fn answer(ep0: &File, stop: &OwnedFd, shared: &Shared) -> Result<()> {
             DISABLE | UNBIND => shared.set(|s| s.enabled = false),
             SETUP if ev.request_type & DIR_IN != 0 => {
                 // Nothing to send: an empty answer acknowledges it.
-                { ep0 }.write(&[]).context("acknowledge a control request")?;
+                loop {
+                    if !ep0_ready(ep0, stop, libc::POLLOUT)? {
+                        return Ok(());
+                    }
+                    match { ep0 }.write(&[]) {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e).context("acknowledge a control request"),
+                    }
+                }
             }
             SETUP => {
                 let mut data = vec![0u8; usize::from(ev.length.get())];
-                { ep0 }.read_exact(&mut data).context("read a control request's data")?;
+                let mut got = 0;
+                while got < data.len() {
+                    if !ep0_ready(ep0, stop, libc::POLLIN)? {
+                        return Ok(());
+                    }
+                    match { ep0 }.read(&mut data[got..]) {
+                        Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "the control request's data ended early").into()),
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e).context("read a control request's data"),
+                    }
+                }
             }
             BIND | SUSPEND | RESUME => {}
             other => bail!("unknown USB control event {other}"),
+        }
+    }
+}
+
+/// Wait until `ep0` is ready for `events` or the stop pipe says the thread
+/// should end, in rounds of 100 ms. False when the stop pipe said so; the
+/// rounds are what keeps a port that never answers again from holding the
+/// thread once the stop pipe has closed but the thread is in a wait.
+fn ep0_ready(ep0: &File, stop: &OwnedFd, events: i16) -> Result<bool> {
+    loop {
+        let mut fds = [
+            libc::pollfd { fd: ep0.as_raw_fd(), events, revents: 0 },
+            libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e).context("wait for USB control events");
+        }
+        if fds[1].revents != 0 {
+            return Ok(false);
+        }
+        if fds[0].revents & (events | libc::POLLERR | libc::POLLHUP) != 0 {
+            return Ok(true);
         }
     }
 }

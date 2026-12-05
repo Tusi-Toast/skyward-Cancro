@@ -184,6 +184,20 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
     })
 }
 
+/// The ROMs that keep their version under a prop of their own, with the name
+/// each goes by.
+const NAMED_ROMS: [(&str, &str); 9] = [
+    ("ro.pixelexperience.version", "Pixel Experience"),
+    ("ro.crdroid.version", "crDroid"),
+    ("ro.arrow.version", "ArrowOS"),
+    ("ro.evolution.version", "Evolution X"),
+    ("ro.havoc.version", "Havoc-OS"),
+    ("ro.rr.version", "Resurrection Remix"),
+    ("ro.omni.version", "OmniROM"),
+    ("ro.aicp.version", "AICP"),
+    ("ro.pa.version", "Paranoid Android"),
+];
+
 /// The version line the pages show for the installed ROM. ROMs whose own
 /// version string does not name their maker get the name read from a prop
 /// of theirs: MIUI's `V9.2.2.0.MXDCNEK` carries no `MIUI` — the ui version
@@ -199,14 +213,43 @@ fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
         let short = lineage.split('-').take(2).collect::<Vec<_>>().join("-");
         return Some(format!("LineageOS {short}"));
     }
+    // The other ROMs that keep their version under a prop of their own,
+    // named as each names itself. Without this a build only ever read as
+    // whatever its display id happened to be.
+    for (prop, name) in NAMED_ROMS {
+        if let Some(version) = system.get(prop) {
+            let short = version.split('-').take(2).collect::<Vec<_>>().join("-");
+            return Some(format!("{name} {short}"));
+        }
+    }
     let raw = system.get(&cfg.device.os_version_prop)?;
     if system.get("ro.miui.ui.version.name").is_some() {
         Some(format!("MIUI {raw}"))
     } else if system.get("ro.mokee.version").is_some() || system.get("ro.mk.version").is_some() {
         Some(format!("MoKee {raw}"))
+    } else if looks_like_a_name(&raw) {
+        // A ROM that puts its own name here (Pixel Experience, crDroid, a
+        // vendor build) keeps it.
+        Some(raw)
+    } else if let Some(release) = system.get("ro.build.version.release") {
+        // The rest leave a build id here: `userdebug`, `eng.xxx.20230101`,
+        // a wall of test-keys. Naming the Android version says more than
+        // that, and never leaves the card with a line it cannot draw.
+        Some(format!("Android {release}"))
     } else {
         Some(raw)
     }
+}
+
+/// Whether a version line reads as a name rather than as an AOSP build id.
+/// The ids carry `userdebug`, `eng.`, a `test-keys` tail or a long run of
+/// dates and hashes; a name is short and has no spaces in the id's places.
+fn looks_like_a_name(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("userdebug") || lower.contains("eng.") || lower.contains("test-keys") || lower.contains("-user ") {
+        return false;
+    }
+    raw.chars().count() <= 28 && !raw.trim().is_empty()
 }
 
 /// The property Android keeps its time zone under, by the zone's name in

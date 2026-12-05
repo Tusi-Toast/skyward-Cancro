@@ -282,6 +282,10 @@ pub enum Action {
     FlashSlots(Pick),
     /// Leave the recovery for this target at once.
     RebootTo(Target),
+    /// Erase all user data from the page that ends an install, so a new
+    /// system is not left with the last one's data: the same erasing the
+    /// wipe page does, without going home and picking it there.
+    WipeAll,
     /// Stop fastboot and bring the recovery's own pages up, without
     /// restarting.
     EnterRecovery,
@@ -746,6 +750,24 @@ const SCRIPT_LINES: usize = 500;
 /// How long a finger rests on an entry before it counts as held, as the
 /// system's long press does.
 const LONG_PRESS_MS: u64 = 400;
+
+/// How long the power key is held before it opens the restart page instead
+/// of turning the panel off. Well past a tap, so blanking the screen stays a
+/// tap, and short enough to feel like the phone's own long press.
+/// How long the power key is held before the restart page comes up, timed
+/// from the press itself. Set at a second and a half: the press, the page's
+/// way in and the eye's own lag make up the rest of the three seconds the
+/// owner counts.
+const POWER_HOLD_MS: u64 = 1500;
+
+/// After the page is up there is a beat with no countdown, then the
+/// screen counts 3S, 2S, 1S. At 1S the knob rests at the end for one more
+/// beat before the phone goes, so reaching 1 does not restart in the same
+/// instant. All from the first press: page at 1.5s, quiet to 2.5s, 3S at
+/// 2.5s, 2S at 3.5s, 1S at 4.5s, restart at 6.5s.
+const HOLD_PAUSE_MS: u64 = POWER_HOLD_MS + 1000;
+const HOLD_SLIDE_MS: u64 = 1000;
+const HOLD_GO_MS: u64 = HOLD_PAUSE_MS + HOLD_SLIDE_MS + 3000;
 /// A finger lifted slower than this, in dp per second, leaves the page
 /// where it is.
 const MIN_FLING_DP: f32 = 50.0;
@@ -1138,6 +1160,15 @@ pub struct App {
     /// The first of the power key and volume down gone down, waiting for
     /// the other to take a screenshot, and when it went down.
     chord: Option<(Key, u64)>,
+    /// A swipe-to-confirm the power key is dragging on its own: which one,
+    /// and when the hold began. The knob runs along the track while the key
+    /// is held, and the thing is done once it has run its length and the
+    /// hold is long enough.
+    hold: Option<(Confirm, u64, u64)>,
+    /// The power key went down while the panel was dark, so this press lit
+    /// it: letting go must not turn it back off, however long that took.
+    /// The time-based guard cannot do this for a slow wake.
+    woke_by_power: bool,
     /// The page scrolling of its own accord, to show the control the keys
     /// moved to or to fold its search bar whole or not at all: where it
     /// comes to rest, and the spring taking it there.
@@ -1297,6 +1328,8 @@ impl App {
             keys: start == Screen::Fastboot,
             button: None,
             chord: None,
+            hold: None,
+            woke_by_power: false,
             seek: None,
             knob: None,
             adjusting: false,
@@ -1373,6 +1406,22 @@ impl App {
         }
     }
 
+    /// Give up a hold that was let go before it ran out: the knob goes
+    /// back and the countdown goes away with it.
+    pub(super) fn cancel_hold(&mut self) {
+        if self.hold.take().is_some() {
+            self.state.confirm = 0.0;
+            self.state.hold_left = 0;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the restart page is open under the control centre, so its
+    /// "restart to" toggle would only reopen what is already showing.
+    pub(super) fn has_reboot_below(&self) -> bool {
+        self.stack.iter().any(|(screen, _, _)| *screen == Screen::Reboot)
+    }
+
     pub fn screen(&self) -> Screen {
         self.top().0
     }
@@ -1428,11 +1477,27 @@ impl App {
             _ => None,
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
-        let chord = self.chord.map(|(_, at)| at + CHORD_MS);
+        // A power key still down is not settled by time passing, and its
+        // chord moment is already behind it: reporting that would have the
+        // loop spin on nothing. The loop is woken for the moment the hold
+        // comes due instead, so the page opens on the third second on every
+        // page rather than on the loop's next one-second look.
+        let chord = match self.chord {
+            Some((Key::Power, at)) => Some(at + POWER_HOLD_MS).filter(|&due| due > now),
+            Some((_, at)) => Some(at + CHORD_MS).filter(|&due| due > now),
+            None => None,
+        };
+        // The count on the restart page turns over on the second, so the
+        // loop is woken for each turn rather than whenever it next looks.
+        let beat = self.hold.map(|(_, at, pause)| {
+            let start = at + pause;
+            let go = start + HOLD_GO_MS - HOLD_PAUSE_MS;
+            if now < start { start } else { (start + (now - start) / 1000 * 1000 + 1000).min(go) }
+        });
         // The rainbow cat's next frame, while its page shows: the loop is to
         // wake for it even with nothing else moving.
         let cat = self.nyan_next(now);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, cat].into_iter().flatten().min()
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, beat, cat].into_iter().flatten().min()
     }
 
     /// When the rainbow cat's next frame is due; `None` while its page is
@@ -1473,9 +1538,84 @@ impl App {
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
         // The key waiting for its partner in a screenshot, left alone long
-        // enough, does what it does alone.
-        if self.chord.is_some_and(|(_, at)| now >= at + CHORD_MS) {
+        // enough, does what it does alone. The power key is left to its own
+        // release: settled here it was done as a tap at the screenshot's
+        // window, so a long press only ever blanked the panel — and doing
+        // what it does here asks for more than the motor, which time passing
+        // may not.
+        if let Some((key, at)) = self.chord
+            && key != Key::Power
+            && now >= at + CHORD_MS
+        {
             fx.extend(self.let_chord_go(now));
+        }
+        // The power key held this long opens the restart page while it is
+        // still held, as the phone's own system offers restart: the page
+        // comes up under the finger rather than waiting for it to lift.
+        // What opening it asks for is carried out here, not handed to time
+        // passing, which may only run the motor.
+        // The power key held this long opens the restart page while it is
+        // still held. On that page the key() itself starts the count, so
+        // only the opening from elsewhere is handled here.
+        let on_reboot = self.screen() == Screen::Reboot;
+        if !on_reboot
+            && let Some((key, at)) = self.chord
+            && key == Key::Power
+            && now >= at + POWER_HOLD_MS
+        {
+            self.chord = None;
+            self.button = Some((key, Press::Spent));
+            let _ = self.act(Action::Open(Screen::Reboot), now);
+            self.hold = Some((Confirm::Reboot, at, HOLD_PAUSE_MS));
+            self.woke_by_power = false;
+            self.refresh_rows(0, self.h);
+        }
+        // The knob the power key drags runs along its track while held, and
+        // the phone goes once it has run its length and the hold is long
+        // enough: no lifting needed.
+        if let Some((which, at, pause)) = self.hold {
+            let held = now.saturating_sub(at);
+            // Nothing until the quiet beat is over, then 3S, 2S, 1S,
+            // each for a second. 1S stays up through the extra beat until
+            // HOLD_GO_MS restarts, so reaching 1 never restarts at once.
+            // `pause` ends the quiet beat, then 3S/2S/1S, one per second,
+            // and 1S stays until HOLD_GO_MS.
+            let left = if held < pause {
+                0
+            } else {
+                // 1 stays up through the last beat, so the wait before the
+                // phone goes is not a blank moment.
+                (3u64.saturating_sub((held - pause) / 1000)).clamp(1, 3) as u8
+            };
+            if left != self.state.hold_left {
+                self.state.hold_left = left;
+                // The count is drawn by the page, so a dirty cache only
+                // shows the old number: redraw the rows with this state.
+                self.refresh_rows(0, self.h);
+            }
+            // The knob sits at one of three places with the number, not
+            // sliding between them: 3S at the left, 2S in the middle, 1S at
+            // the right. A number and a part-way knob read as being out of
+            // step, which is what a smooth slide did here.
+            let along = match left {
+                3 => 0.0,
+                2 => 0.5,
+                1 => 1.0,
+                _ => self.state.confirm,
+            };
+            if (along - self.state.confirm).abs() > 0.001 {
+                self.state.confirm = along;
+                self.refresh_rows(0, self.h);
+            }
+            // The phone goes one beat after 1S, measured from this hold's
+            // own quiet beat: 4s after the press on the home page, 5s after
+            // on the restart page.
+            if held >= pause + HOLD_GO_MS - HOLD_PAUSE_MS {
+                self.hold = None;
+                self.state.confirm = 0.0;
+                self.state.hold_left = 0;
+                fx.extend(self.confirmed(which, now));
+            }
         }
         // An entry of the file manager held long enough, under a finger or
         // the power key, opens what can be done with it, a folder as much as

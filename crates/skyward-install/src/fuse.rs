@@ -467,9 +467,13 @@ mod device {
         /// result says whether serving went well, and why the package
         /// stopped being readable if it did.
         pub fn unmount(self) -> (S, Result<Option<Fault>>) {
+            crate::run::mark("unmount: stopping the server");
             let stopped = stop();
+            crate::run::mark("unmount: waiting for it to end");
             let (source, served) = self.thread.join().expect("the FUSE thread does not panic");
+            crate::run::mark("unmount: server ended");
             let unmounted = skyward_block::mount::umount_detach(Path::new(MOUNT_POINT));
+            crate::run::mark("unmount: package let go");
             (source, stopped.and(unmounted).and(served))
         }
     }

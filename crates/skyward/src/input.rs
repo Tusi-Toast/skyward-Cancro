@@ -14,12 +14,20 @@ use std::path::PathBuf;
 pub enum Event {
     /// A touch and when the panel reported it, on [`monotonic_ms`]'s clock.
     Touch(Touch, u64),
-    /// A button going down, or coming back up.
-    Key(Key, bool),
+    /// A button going down, or coming back up, stamped when the panel
+    /// reported it. The main loop can be asleep when a press arrives, so
+    /// its own clock is too late to time a hold from.
+    Key(Key, bool, u64),
 }
 
-/// Milliseconds on the monotonic clock, which the touch panel stamps its
-/// events with.
+/// When the kernel stamped this event, on the same clock the panel uses
+/// for touches. The main loop can be asleep when a key arrives, so its own
+/// clock would time the hold from when it woke, not when the key went down.
+fn event_ms(e: &InputEvent) -> u64 {
+    let time = e.as_ref().time;
+    time.tv_sec as u64 * 1000 + time.tv_usec as u64 / 1000
+}
+
 pub fn monotonic_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
@@ -200,7 +208,7 @@ impl Panel {
                 // itself; the UI times its own repeats.
                 EventSummary::Key(_, code, value @ (0 | 1)) => {
                     if let Some(k) = key_of(code) {
-                        out.push(Event::Key(k, value == 1));
+                        out.push(Event::Key(k, value == 1, event_ms(&e)));
                     }
                 }
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slot = v,
@@ -368,7 +376,7 @@ impl Inputs {
                         if let EventSummary::Key(_, code, value @ (0 | 1)) = e.destructure()
                             && let Some(k) = key_of(code)
                         {
-                            out.push(Event::Key(k, value == 1));
+                            out.push(Event::Key(k, value == 1, event_ms(&e)));
                         }
                     }
                 }

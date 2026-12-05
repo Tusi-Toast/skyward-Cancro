@@ -169,12 +169,32 @@ pub struct Plan {
 /// by one it cannot finish for the system. The data partition is erased
 /// only as one the system makes afresh as it starts, unless `reformat`
 /// names the filesystem the system asked for it to be made as here.
+/// What to make the data partition as when a wipe request names no
+/// filesystem. A phone whose table marks it `formattable` makes a
+/// discarded partition afresh as it starts, so it needs nothing here. The
+/// others do not: a device-admin wipe carries only `--wipe_data`, and
+/// leaving data with no filesystem made the next start fail to mount it,
+/// ask for another wipe, and keep the phone at the splash forever.
+/// What to make data with when the request did not say. Always a filesystem:
+/// an erased data partition has none, and whether the system would make one
+/// as it starts depends on the system's own table, which this recovery
+/// cannot see. cancro's MIUI and Lineage tables do not mark /data
+/// `formattable`, so a discarded partition made the next start fail to mount
+/// it, ask for another wipe, and keep the phone at the splash forever. The
+/// `formattable` line in this recovery's table says recovery *may* format
+/// it — it is not a promise that the system will, so it must not be read as
+/// one.
+fn default_reformat(data: &Entry) -> Option<String> {
+    Some(if data.filesystem == "f2fs" { "f2fs" } else { "ext4" }.to_string())
+}
+
 pub fn factory_reset(reformat: Option<String>) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if let Some(hold) = update_hold()? {
             return Ok(Err(Refusal::Update(hold)));
         }
         let data = first(DATA)?;
+        let reformat = reformat.or_else(|| default_reformat(&data));
         if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
@@ -1099,5 +1119,23 @@ mod tests {
         let cache = cache_with_logs("cache-f2fs");
         remake_cache(&cache.entry, "f2fs").unwrap();
         cache.holds_the_logs_alone("f2fs");
+    }
+
+    fn table_entry(data: &str) -> Entry {
+        fstab::entries(&format!("/dev/block/by-name/userdata /data {data}"))
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_wipe_without_a_filesystem_rebuilds_one_always() {
+        assert_eq!(default_reformat(&table_entry("ext4 noatime wait,check,encryptable=footer")), Some("ext4".into()));
+        assert_eq!(default_reformat(&table_entry("f2fs noatime wait,check")), Some("f2fs".into()));
+        // `formattable` says recovery may make it, not that the system will:
+        // the system's own table is the one that decides, and this recovery
+        // cannot see it. cancro's system tables leave /data without the
+        // mark, so a discard here is a phone at the splash for good.
+        assert_eq!(default_reformat(&table_entry("ext4 noatime wait,check,formattable")), Some("ext4".into()));
     }
 }

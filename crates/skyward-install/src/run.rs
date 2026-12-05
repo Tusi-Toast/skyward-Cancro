@@ -200,6 +200,13 @@ fn run(ctx: &mut Context) -> Outcome {
         Ok(usb) => usb,
         Err(e) => return failed(e.context("set USB up for sideload")),
     };
+    // A sideload can wedge: the computer's `adb sideload` goes away before the
+    // phone has finished reading, and the read then waits for a peer that will
+    // never answer, with the port still taken away from adb. The screen cannot
+    // leave that page (the return is refused while sideloading) and the phone
+    // has to be forced off. Hand the port back on our own after this long, so
+    // the page ends and adb answers again.
+    let guard = PortGuard::start();
     ctx.send(Event::Waiting);
     let mut conn = Connection::new(endpoints, banner(adb::SIDELOAD));
     ctx.shared.accepting(true);
@@ -216,6 +223,7 @@ fn run(ctx: &mut Context) -> Outcome {
         Err(adb::Error::OldHost) => (Outcome::Refused(Refusal::OldHost), conn),
         Err(e) => (failed(anyhow!(e).context("wait for adb sideload")), conn),
     };
+    guard.stop();
     if let Err(e) = usb.close(conn.into_link()) {
         let _ = kmsg(&format!("install: USB not handed back to adb: {e:#}"));
     }
@@ -224,6 +232,46 @@ fn run(ctx: &mut Context) -> Outcome {
         return Outcome::Cancelled;
     }
     outcome
+}
+
+/// Hands the USB port back to adb if the sideload has not finished in time.
+/// Dropped or stopped when the sideload ends the normal way.
+struct PortGuard {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PortGuard {
+    /// How long a sideload may take before the port is taken back. A package
+    /// of a phone's whole system reads and installs in a few minutes; ten is
+    /// past any of that and means the read will not finish.
+    const LIMIT: Duration = Duration::from_secs(600);
+
+    fn start() -> PortGuard {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = stopped.clone();
+        thread::Builder::new()
+            .name("sideload-guard".into())
+            .spawn(move || {
+                let until = Instant::now() + Self::LIMIT;
+                while Instant::now() < until {
+                    if watching.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+                if watching.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let _ = kmsg("install: the sideload read did not finish; handing the port back to adb");
+                let _ = skyward_sys::usb::set(skyward_sys::usb::resting(), Duration::from_secs(10));
+            })
+            .ok();
+        PortGuard { stopped }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// What installing came to while the package was still served.
@@ -241,6 +289,7 @@ enum Done {
 /// how the install went, as rescue does, where sideload only says the
 /// package was read.
 fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, rescue: bool) -> (Outcome, Connection<Endpoints>) {
+    mark("the computer offers a package");
     let _ = kmsg(&format!("install: {} bytes offered in blocks of {}", offer.size, offer.block_size));
     let ending = |outcome: &Outcome| match (rescue, outcome) {
         (true, Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::SystemInstalled { .. }) | (false, _) => adb::DONE,
@@ -261,10 +310,18 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         }
     };
     let mount = mounted.serve(conn);
+    let began = Instant::now();
+    mark("install begins");
     let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
+    let _ = kmsg(&format!("install: the script is done, {:?} in", began.elapsed()));
+    mark("install returned");
     let (mut conn, served) = mount.unmount();
+    mark("package unmounted");
+    let _ = kmsg(&format!("install: the package let go, {:?} in", began.elapsed()));
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
+    mark("computer told");
+    let _ = kmsg(&format!("install: the computer told, {:?} in", began.elapsed()));
     (outcome, conn)
 }
 
@@ -427,9 +484,29 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
     }
 }
 
+/// Leave a line somewhere that outlives the ramdisk, so an install that
+/// hangs can be read after a restart. The log in the ramdisk goes with the
+/// reboot that a hang leads to, and the stage it stopped at is the one
+/// thing worth keeping.
+pub(crate) fn mark(what: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let line = format!("{now} {what}\n");
+    // The folder may not be there on a data partition made anew, and the
+    // ramdisk's own goes with the restart a hang leads to.
+    for dir in ["/data/local/tmp", "/data", "/tmp"] {
+        let _ = fs::create_dir_all(dir);
+        let path = Path::new(dir).join("skyward-install-stage.txt");
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.sync_all();
+        }
+    }
+}
+
 /// Install the package being served, `size` bytes; `file_name` is the name
 /// of its file, where it is one on the phone.
 fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+    mark("install: reading the package's index");
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
@@ -968,10 +1045,13 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
+    mark("script starts");
     let ran = run_binary(ctx);
+    mark("script ended");
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
+    mark("what the script left is taken away");
     // What the script wrote over goes back however it ended, and so does
     // the recovery of the slot that starts next, which a package that
     // installs to the other slot switches to.
@@ -1171,10 +1251,12 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     if let Some(last) = thousandths(&bar).filter(|&last| shown != Some(last)) {
         ctx.send(Event::Progress(Stage::Script { thousandths: last }));
     }
+    mark("script's outputs closed");
     let status = match ended {
         Some((status, _)) => status,
         None => child.wait().context("wait for the install script")?,
     };
+    mark("script reaped");
     writeln!(log, "[ended: {status}]").context("write the log")?;
     Ok((status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)), wipe_cache))
 }

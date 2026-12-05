@@ -48,6 +48,9 @@ pub struct State {
     pub pattern: Vec<usize>,
     /// How far the swipe-to-confirm knob is dragged, 0 to 1.
     pub confirm: f32,
+    /// Seconds left on the power-key hold, shown under the restart bar:
+    /// 3, 2, 1 while the knob runs, 0 once it is done.
+    pub hold_left: u8,
     pub install: Install,
     /// What the file chosen in a place is to be installed as, which the
     /// one-click rows set and the file chosen spends.
@@ -225,6 +228,7 @@ impl Default for State {
             phone_logs: 0,
             pattern: Vec::new(),
             confirm: 0.0,
+            hold_left: 0,
             install: Install::Idle,
             install_as: InstallAs::Update,
             avatar_taps: 0,

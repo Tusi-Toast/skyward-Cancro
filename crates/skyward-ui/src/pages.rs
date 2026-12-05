@@ -22,7 +22,7 @@ use crate::theme::Theme;
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-11-30 20:10";
+const BUILD_TIME: &str = "2026-12-05 20:35";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};
@@ -51,6 +51,9 @@ pub struct Ctx<'a> {
     pub f: &'a Fonts,
     pub info: &'a DeviceInfo,
     pub state: &'a State,
+    /// Whether the restart page is under this one, so the control centre's
+    /// "restart to" toggle needs no place to go.
+    pub reboot_below: bool,
     /// The shell the terminal page shows, once one has started.
     pub term: Option<&'a Term>,
     /// The part of the page to draw; all of it if none is given. The page
@@ -113,6 +116,12 @@ pub fn controls(cx: &Ctx) -> Frame {
     };
     c.fill_round_rect(card_x, top, card_w, bottom - top, m.dp(30.0), shade);
     for (k, (icon, label, action, lit)) in circles.iter().enumerate() {
+        // On the restart page the "restart to" toggle would reopen the
+        // page already showing, which cost a beat of the old page. Hide it
+        // there: the other three stay where they are.
+        if *action == Action::Open(Screen::Reboot) && cx.reboot_below {
+            continue;
+        }
         let cx0 = card_x + pad + inner_w * ((k as f32 + 0.5) / 4.0);
         let (tile, ink) = if *lit { (t.pal.accent, Rgba::rgb(255, 255, 255)) } else { (t.pal.bg, t.pal.text) };
         c.fill_circle(cx0, cy, r, tile);
@@ -477,9 +486,8 @@ pub fn settings(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
-    // 文件传输（内核 f_mtp）开机即自动开启，整卷共享给电脑，不再要开关：
-    // v125 起设置页去掉「U 盘模式」行及其脚注（旧 prefs 里的
-    // file_transfer 键仍能读回，动作路径保留仅不再有入口）。
+    // 文件传输（内核 f_mtp）开机即自动开启，整卷共享给电脑，不要开关：
+    // sideload 结束时也自动恢复它，电脑随时插线都看得到手机。
     y = widgets::section(&mut c, t, f, general.bottom, l.pick(texts::settings::DEBUGGING));
     let debug = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)]);
     out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
@@ -1014,8 +1022,15 @@ pub fn reboot(cx: &Ctx) -> Frame {
         y = slots.bottom;
     }
     let (label, danger) = confirm_label(Confirm::Reboot, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+    // Keep the bar below the list: lifting it covers the last row ("关机").
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(4.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Reboot) });
+    widgets::hold_countdown(&mut c, t, f, track, s.hold_left);
+    // The note shares the line under the bar with the countdown, to the
+    // right of it: alone below the bar it fell past the panel's bottom.
+    let note = l.among("注：长按倒计时3s自动重启当前选择模式", "註：長按倒數計時3s自動重啟當前選擇模式", "Note: holding counts 3s, then restarts the chosen mode");
+    let (_, ink) = f.body.ink(t.m.sub_px);
+    c.text(&f.body, note, t.m.margin + t.m.dp(76.0), track.y + track.h + t.m.dp(16.0) - ink, t.m.sub_px, t.pal.subtitle, None);
     Frame::new(t, c, out, l.pick(texts::page::REBOOT), top)
 }
 
@@ -1585,6 +1600,12 @@ fn finished(
             let y = widgets::list(c, t, f, top, &[standing(l.pick(installed::FLASHED), GREEN, Icon::Install, &detail)]).bottom;
             let mut rows = vec![restart];
             let mut acts = vec![Action::RebootTo(Target::System)];
+            // An image written over the system leaves the old data behind,
+            // which a new system may not start on.
+            if matches!(partition.as_str(), "system" | "super") {
+                rows.push(Row::new(l.pick(installed::WIPE_DATA)).icon(RED, Icon::Wipe));
+                acts.push(Action::Open(Screen::Wipe));
+            }
             if *partition == "recovery" {
                 rows.push(Row::new(l.pick(installed::REBOOT_TO_RECOVERY)).icon(ORANGE, Icon::Power));
                 acts.push(Action::RebootTo(Target::Recovery));
@@ -1598,8 +1619,18 @@ fn finished(
         Outcome::Ran { .. } => {
             let ran = l.pick(installed::SCRIPT_RAN);
             let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, ran)]).bottom;
-            let next = widgets::list(c, t, f, y + gap, &[restart, again]);
-            out.extend(hits(&next.rows, &[Action::RebootTo(Target::System), another]));
+            // A package that ran a script has usually written a system
+            // over the old one, whose data is still there and may keep it
+            // from starting: clearing it is offered right here, before the
+            // restart, rather than left to be found on the home page.
+            let mut options = vec![restart];
+            let mut acts = vec![Action::RebootTo(Target::System)];
+            options.push(Row::new(l.pick(installed::WIPE_DATA)).icon(RED, Icon::Wipe));
+            acts.push(Action::Open(Screen::Wipe));
+            options.push(again);
+            acts.push(another);
+            let next = widgets::list(c, t, f, y + gap, &options);
+            out.extend(hits(&next.rows, &acts));
             let y = reflashed(c, cx, next.bottom);
             let y = afterwards_of(c, cx, y, true);
             script_output(c, cx, y, rows)
@@ -3668,8 +3699,12 @@ pub fn fastboot(cx: &Ctx) -> Frame {
 
 /// Where to go once what the system asked for has stopped or cannot be
 /// done, in the order the pages list them.
-const AFTERWARDS: [(Text, Action); 3] = [
+const AFTERWARDS: [(Text, Action); 4] = [
     (texts::installed::REBOOT_TO_SYSTEM, Action::RebootTo(Target::System)),
+    // A new system on the last one's data starts with its own setup and
+    // often enough does not start at all. Erasing is offered here rather
+    // than after going home for it.
+    (texts::page::WIPE, Action::WipeAll),
     (texts::afterwards::ENTER_RECOVERY, Action::Dismiss),
     (texts::reboot::target::POWER_OFF, Action::RebootTo(Target::PowerOff)),
 ];

@@ -58,6 +58,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// program behind the new one has to start and get ready first.
 const USB_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Leave a line where a restart keeps it, so a port that did not come back
+/// can be read once the phone is turned off and on again.
+fn mark_ui(what: &str) {
+    use std::io::Write as _;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let line = format!("{now} {what}\n");
+    for dir in ["/data/local/tmp", "/data", "/tmp"] {
+        let _ = std::fs::create_dir_all(dir);
+        let path = std::path::Path::new(dir).join("skyward-ui-stage.txt");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.sync_all();
+        }
+    }
+}
+
 /// How long the page shows that the work the system asked for is done
 /// before the phone starts the system or powers off.
 const LEAVE_AFTER_MS: u64 = 1500;
@@ -1741,6 +1757,7 @@ impl<'a> Pages<'a> {
                 self.erase_leaves = true;
             }
             Work::Sideload { .. } => {
+                self.yield_port_to_sideload()?;
                 self.app.start_sideload();
                 self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
                 self.sideloading = true;
@@ -1921,7 +1938,16 @@ impl<'a> Pages<'a> {
                 // The power key held past its wait for volume down turns
                 // the screen off.
                 Effect::Ticks => self.ticks()?,
-                other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
+                // Time passing can ask for more than the motor: the power
+                // key held to its end restarts the phone, and that comes
+                // out of this loop. Doing it here keeps a hold from being
+                // a panic ("time passing asks for nothing but the motor").
+                other => {
+                    let mut queue = VecDeque::from(vec![other]);
+                    while let Some(f) = queue.pop_front() {
+                        queue.extend(self.effect(f, now)?);
+                    }
+                }
             }
         }
         let unix = unix_now()?;
@@ -2211,6 +2237,15 @@ impl Pages<'_> {
             if finished {
                 self.installer = None;
                 self.sideloading = false;
+                // 文件传输跟着恢复（TWRP 的做法）：MTP 是默认状态，电脑
+                // 插着线就该看得到手机，刷完包直接拖下一个进去。adb 让位
+                // （cancro 一颗 FunctionFS）；要再 sideload，完成页上的
+                // 「再次发送」自己会把端口切回去。切换经 port-take 线程
+                // 异步做，完成页先上屏，不等端口。
+                if matches!(self.request.work, Work::Sideload { .. } | Work::Rescue) {
+                    mark_ui("a package from the computer ended; file transfer comes back");
+                    self.file_transfer(true, now)?;
+                }
                 // A Magisk zip was flashed: once its boot patch succeeded,
                 // its companion app goes into Download, for the user to
                 // install once the phone has started. It is NOT put into
@@ -2802,8 +2837,8 @@ impl Pages<'_> {
                     answer(asked, self.fastboot)
                 }
                 Incoming::Input(Event::Touch(t, at)) => self.app.touch(t, &self.fonts, at),
-                Incoming::Input(Event::Key(k, true)) => self.app.key(k, now),
-                Incoming::Input(Event::Key(k, false)) => self.app.key_up(k, now),
+                Incoming::Input(Event::Key(k, true, at)) => self.app.key(k, at),
+                Incoming::Input(Event::Key(k, false, at)) => self.app.key_up(k, at),
             };
             // What the pages ask for in answer to the work done goes on
             // after it.
@@ -2853,6 +2888,7 @@ impl Pages<'_> {
             }
             Effect::Sideload => {
                 if self.may_install(now)? {
+                    self.yield_port_to_sideload()?;
                     self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
                     self.sideloading = true;
                 }
@@ -3138,6 +3174,22 @@ impl Pages<'_> {
 
     /// Whether an install may start: none runs, and file transfer has let
     /// internal storage go, which the page is told otherwise.
+    /// Sideload takes the kernel's one FunctionFS instance for adb. A live
+    /// MTP service holds that instance and its ep0, and the pages keep the
+    /// port resting at `mtp,adb`, so the adb descriptors the installer writes
+    /// are refused with EINVAL. `withhold` alone only takes internal storage
+    /// back; it leaves the service and its endpoint up. End the service and
+    /// let the port rest at adb before the installer starts, joining the MTP
+    /// thread here because the installer claims ep0 at once.
+    fn yield_port_to_sideload(&mut self) -> Result<()> {
+        skyward_sys::usb::set_mtp(false);
+        self.app.state.file_transfer = false;
+        if let Some(t) = self.transfer.take() {
+            t.stop(false)?;
+        }
+        Ok(())
+    }
+
     fn may_install(&mut self, now: u64) -> Result<bool> {
         ensure!(self.installer.is_none(), "an installer is running already");
         if withhold(&mut self.transfer, &mut self.app, now)? {

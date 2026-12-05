@@ -123,6 +123,50 @@ Skyward starts even when there is no bootable system installed.
 
 ![...](slides/en/out/15-no-system.png)
 
+## What's new since v139 (2026-12-05)
+
+### Added
+
+- **Power-hold reboot page.** Holding power for 1.5 s opens the reboot page;
+  after a 1 s pause a 3S / 2S / 1S countdown runs with the slider snapping
+  left / centre / right, then another 1 s before the chosen mode is run.
+  Letting go early cancels it cleanly. Sleeping with power still works, and
+  the countdown is drawn above the slider so it is never clipped.
+- **Wipe data from the install-complete page**, alongside reboot and sending
+  the package again, in all 15 languages.
+- **A sideload watchdog** that hands USB back to adb after 10 minutes, so a
+  stalled transfer no longer traps the page and needs a hard reset.
+- **Rom names for builds that hide them.** Pixel Experience, crDroid,
+  ArrowOS, Evolution X, Havoc-OS, Resurrection Remix, OmniROM, AICP and
+  Paranoid Android are named from their own props; anything else that is
+  just a build id reads as `Android <version>` instead of a wall of hashes.
+- **On-device install-stage logging**, so a hang can be traced to its step.
+
+### Fixed
+
+- **`adb sideload` never worked on cancro.** Its 3.4 kernel only accepts
+  FunctionFS v1 descriptors, not v2; the descriptors and strings were
+  rewritten for v1 and the init rules now bring up a clean adb function.
+  Sideload now transfers a whole ROM (`Total xfer: 1.00x`).
+- **A wipe left data with no filesystem**, which put LineageOS 21 in a boot
+  loop asking for another wipe. Data is now always rebuilt as ext4 (or
+  f2fs where the table says so), and `mke2fs` gets two `-F` flags so it will
+  format a partition this recovery itself has open.
+- **File transfer showed an empty storage** after a wipe or a fresh install:
+  `/data/media/0` is now created before `/sdcard` is bind-mounted.
+- **Power-hold bugs**: no response while the screen was asleep, no page on
+  release at the third second, a clipped countdown, a slider covering the
+  Shutdown row, and a panic at the fourth second.
+- **Back from the reboot page brought the control centre up twice.**
+- **Sideload finished but hung on "Installing" and vanished from adb.** The
+  USB control thread could block forever on ep0 once the computer left, so
+  the finish event was never sent. ep0 is now non-blocking and every wait
+  watches the stop pipe, with a bounded join as a backstop.
+- **MTP could not be seen by Windows after a sideload.** The device now
+  returns to MTP on its own when an install ends, and its USB identity is
+  the known-good `05C6/0360` — Windows installs the MTP driver for it
+  instead of writing off the earlier `18D1` ids as having no descriptors.
+
 ## Known issues
 
 - The **Install Magisk** one-click row is removed (2026-11-30, v139). Its

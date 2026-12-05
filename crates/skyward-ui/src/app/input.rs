@@ -422,12 +422,29 @@ impl App {
         {
             return self.screenshot(key, now);
         }
-        let mut fx = self.let_chord_go(now);
+        // The kernel repeats a key that is still held. That repeat is the
+        // same press, so settling it here would take the press for a short
+        // one: the panel went off and the hold's clock started again from
+        // the repeat, a beat late. Leaving it be keeps one clock from the
+        // moment the key went down, on every page.
+        let mut fx = match self.chord {
+            Some((held, _)) if held == key => Vec::new(),
+            _ => self.let_chord_go(now),
+        };
         if !self.display_on {
             // The power key lights the dark panel, and does only that, as on
-            // the phone's own system; the other keys leave it dark.
+            // the phone's own system; the other keys leave it dark. It is
+            // still watched for a hold: a press that stays down opens the
+            // restart page, so a dark panel does not swallow the long press.
             if key == Key::Power {
                 self.wake(now);
+                self.woke_by_power = true;
+                // The first repeat after waking is still the same press:
+                // keeping the clock it started with is what lets the hold
+                // come due three seconds after the finger went down.
+                if self.chord.is_none() {
+                    self.chord = Some((key, now));
+                }
             }
             self.button = Some((key, Press::Spent));
             return fx;
@@ -448,7 +465,18 @@ impl App {
         }
         self.stir(now);
         if matches!(key, Key::Power | Key::VolumeDown) {
-            self.chord = Some((key, now));
+            // The kernel repeats a key that is held, and each repeat must
+            // not restart the clock: the power key would never reach its
+            // hold while a finger is on it, which is exactly when it should.
+            if self.chord.map(|(held, _)| held) != Some(key) {
+                self.chord = Some((key, now));
+                // Already on the restart page: the page is up, so the hold
+                // starts here and only waits its quiet beat. The main loop
+                // need not open the page, so set the count right away.
+                if key == Key::Power && self.screen() == Screen::Reboot {
+                    self.hold = Some((Confirm::Reboot, now, HOLD_SLIDE_MS));
+                }
+            }
             return fx;
         }
         fx.extend(self.key_down(key, now, now));
@@ -482,6 +510,20 @@ impl App {
     /// What a button that went down `at` does on its own, `now`: a key
     /// held is timed from when it went down, the screen goes off from now.
     fn key_down(&mut self, key: Key, at: u64, now: u64) -> Vec<Effect> {
+        // Letting go of the power key while the knob it dragged is still
+        // short of the end puts the knob back and leaves the page be.
+        if key == Key::Power && self.hold.is_some() {
+            self.cancel_hold();
+            self.button = Some((key, Press::Spent));
+            return Vec::new();
+        }
+        // Just lit, the panel only stays awake: a power press meant to light
+        // it must not turn it back off.
+        if key == Key::Power && self.just_woke(now) {
+            self.stir(now);
+            self.button = Some((key, Press::Spent));
+            return Vec::new();
+        }
         match key {
             Key::Back => {
                 self.button = Some((key, Press::Spent));
@@ -525,9 +567,16 @@ impl App {
                         self.button = Some((key, Press::Slide { which, track: rect, at }))
                     }
                     Some(spot) => self.button = Some((key, Press::Power { spot, at })),
-                    // Turning the screen off, the key ticks the motor.
+                    // Turning the screen off, the key ticks the motor — but
+                    // held down it opens the restart page instead, as a
+                    // phone's own system offers restart on a long press. A
+                    // long press that only blanked the panel left no way to
+                    // restart without going through the home page.
                     None => {
                         self.button = Some((key, Press::Spent));
+                        if now.saturating_sub(at) >= POWER_HOLD_MS {
+                            return self.act(Action::Open(Screen::Reboot), now);
+                        }
                         self.sleep(now);
                         return vec![Effect::Ticks];
                     }
@@ -542,6 +591,35 @@ impl App {
     /// partner in a screenshot came, the key waiting for it first does what
     /// it does alone.
     pub fn key_up(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        if key == Key::Power {
+            self.cancel_hold();
+        }
+        // Held to the mark and let go before the main loop's next turn:
+        // the page is due now. This is the case that used to be swallowed
+        // by the wake guard below — a dark-panel long press ending at the
+        // third second opened nothing until the next second.
+        if key == Key::Power {
+            if let Some((held, at)) = self.chord
+                && held == key
+                && now.saturating_sub(at) >= POWER_HOLD_MS
+            {
+                self.chord = None;
+                self.button = Some((key, Press::Spent));
+                self.woke_by_power = false;
+                if self.screen() != Screen::Reboot {
+                    return self.act(Action::Open(Screen::Reboot), now);
+                }
+            }
+        }
+        // A press that lit the panel leaves it lit when let go, however
+        // slowly it was let go.
+        if key == Key::Power && self.woke_by_power {
+            self.woke_by_power = false;
+            self.chord = None;
+            self.button = None;
+            self.dirty = true;
+            return Vec::new();
+        }
         let mut fx = match self.chord {
             Some((first, _)) if first == key => self.let_chord_go(now),
             _ => Vec::new(),

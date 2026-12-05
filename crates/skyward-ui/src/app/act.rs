@@ -29,6 +29,12 @@ impl App {
                 return Vec::new();
             }
             Action::Open(s) => {
+                // Coming from the control centre, drop it rather than stack
+                // under the page: going back from there must land on the
+                // page behind the centre, not reopen the centre itself.
+                if self.screen() == Screen::Controls && s != Screen::Controls && self.stack.len() > 1 {
+                    self.stack.pop();
+                }
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
@@ -173,6 +179,7 @@ impl App {
                 }
             }
             Action::RebootTo(target) => return vec![Effect::Reboot(target)],
+            Action::WipeAll => return vec![Effect::Wipe(vec![Wipe::All])],
             Action::EnterRecovery => return vec![Effect::EnterRecovery],
             Action::Dismiss => {
                 self.stack = vec![(Screen::Home, 0.0, Focus::Unset)];

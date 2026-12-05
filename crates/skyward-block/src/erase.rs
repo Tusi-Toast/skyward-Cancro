@@ -101,7 +101,14 @@ fn command(device: &Path, filesystem: &str, extras: &[String], casefold: bool, p
             Ok((MAKE_F2FS, args))
         }
         "ext4" => {
-            args.extend(["-F", "-t", "ext4", "-b", "4096", "-I", "512"].map(String::from));
+            // Two -F, not one. mke2fs refuses a device that something still
+            // holds open ("apparently in use by the system") unless force is
+            // given twice; one only covers a device that looks mounted. The
+            // data partition is opened by this recovery to look at it, and a
+            // single -F left every device-admin wipe failing at the format,
+            // so data kept no filesystem and the phone stayed at the splash
+            // (2026-12-03).
+            args.extend(["-F", "-F", "-t", "ext4", "-b", "4096", "-I", "512"].map(String::from));
             if has("metadata_csum") {
                 args.extend(["-O", "metadata_csum", "-O", "64bit", "-O", "extent"].map(String::from));
             }

@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 static MTP: AtomicBool = AtomicBool::new(false);
 
-/// What the port offers while nothing else has it: the kernel's own f_mtp
-/// holds no FunctionFS instance, so adb goes beside it always — the channel
-/// the phone can still be repaired through.
+/// What the port offers while nothing else has it: MTP alone, like the
+/// stock system's own recovery — the computer's OS-descriptor ask only
+/// gets answered for a single-function f_mtp (a composite with adb beside
+/// it fails the ask and is then written off in its usbflags for good, and
+/// the MTP driver never installs). adb lets the port go while file
+/// transfer is on, and comes back through the sideload handler.
 pub fn resting() -> &'static str {
     if MTP.load(Ordering::Relaxed) {
-        "mtp,adb"
+        "mtp"
     } else {
         "adb"
     }
