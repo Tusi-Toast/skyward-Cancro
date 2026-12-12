@@ -136,15 +136,39 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Hand the open module `file` to the kernel with the settings `params`.
+///
+/// `finit_module` came in with 3.8; on the 3.4 kernels of phones this old
+/// the syscall number it takes means something else and answers EPERM, so
+/// the image is handed over the way those kernels do it, `init_module`,
+/// which reads the whole module from memory.
 #[cfg(target_os = "android")]
 fn finit_module(file: &fs::File, params: &str) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let params = std::ffi::CString::new(params).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let rc = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), params.as_ptr(), 0 as libc::c_int) };
+    let settings = std::ffi::CString::new(params).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let rc = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), settings.as_ptr(), 0 as libc::c_int) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let first = std::io::Error::last_os_error();
+    match first.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EINVAL) => {}
+        _ => return Err(first),
+    }
+    let image = fs::read(file_path(file))?;
+    let rc = unsafe {
+        libc::syscall(libc::SYS_init_module, image.as_ptr(), image.len() as libc::c_ulong, settings.as_ptr())
+    };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Where an open file is, for the call that needs the module itself.
+#[cfg(target_os = "android")]
+fn file_path(file: &fs::File) -> std::path::PathBuf {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or_default()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -159,6 +183,23 @@ pub fn insmod(path: impl AsRef<Path>, params: &str) -> Result<()> {
         Ok(()) => Ok(()),
         // Already loaded is success for our purposes.
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        // A driver the kernel already carries, built in, is not loaded
+        // again — but only once the kernel has shown it cannot load
+        // anything at all. The 3.4 kernels of phones this old may have no
+        // module support (`/proc/modules` missing, every load answered
+        // ENOSYS), and their `/sys/module` still lists what is built in.
+        // Never skip before the attempt, though: a name in `/sys/module`
+        // can also be a stub whose code never runs, and skipping that
+        // turns a failed load into a silent fake success.
+        Err(_)
+            if !Path::new("/proc/modules").exists()
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| Path::new("/sys/module").join(name).exists()) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e).with_context(|| format!("finit_module {}", path.display())),
     }
 }

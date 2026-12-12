@@ -25,6 +25,10 @@ november = "11月"
 december = "12月"
 
 [common]
+cut = "剪切"
+copy = "复制"
+select_all = "全选"
+paste = "粘贴"
 unreadable = "无法读取"
 unexpected = "发生意外错误。"
 try_again = "重试"

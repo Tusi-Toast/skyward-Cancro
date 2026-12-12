@@ -80,6 +80,9 @@ pub enum Ramdisk {
     Generic,
     /// A recovery's, which holds the recovery program.
     Recovery,
+    /// A ramdisk in a packing we cannot open (e.g. a stock TWRP's lzma),
+    /// so we cannot tell whether it is Android's or a recovery's.
+    Unknown,
 }
 
 /// The filesystem an image holds.
@@ -108,8 +111,8 @@ impl ImageKind {
     /// without one it needs boot's.
     fn partitions(self) -> &'static [&'static str] {
         match self {
-            ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery } => &["recovery", "boot"],
-            ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery } => &["recovery"],
+            ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery | Ramdisk::Unknown } => &["recovery", "boot"],
+            ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery | Ramdisk::Unknown } => &["recovery"],
             ImageKind::Boot { kernel: true, .. } => &["boot"],
             ImageKind::Boot { kernel: false, .. } => &["init_boot"],
             ImageKind::VendorBoot => &["vendor_boot"],
@@ -307,7 +310,17 @@ pub fn detect<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<ImageKind> {
             0 => Ramdisk::None,
             size => {
                 file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
-                ramdisk(file.take(u64::from(size))).context("read the ramdisk")?
+                // A stock recovery (e.g. TWRP for cancro) packs its ramdisk
+                // with lzma, which we cannot open here. That does not make
+                // the image unflashable: fall back to Other so the user can
+                // still pick the partition it should go to by its name.
+                match ramdisk(file.take(u64::from(size))) {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("image: ramdisk not read: {e:#}"));
+                        Ramdisk::Unknown
+                    }
+                }
             }
         };
         ensure!(kernel || ramdisk != Ramdisk::None, "the boot image holds neither a kernel nor a ramdisk");
@@ -448,7 +461,7 @@ pub fn named(file_name: &str) -> &str {
 /// partition. Beyond that the name alone decides, and names only what the
 /// phone has in both slots or in super: those are the partitions an update
 /// writes, where one it has once is its own to keep.
-pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[String]) -> Result<Vec<Target>> {
+pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[String], has_slots: bool) -> Result<Vec<Target>> {
     let slotted = |name: &str| -> Result<bool> {
         for slot in [Slot::A, Slot::B] {
             let path = device(dir, name, slot);
@@ -458,12 +471,20 @@ pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[Stri
         }
         Ok(true)
     };
+    let single = |name: &str| -> Result<bool> {
+        let path = dir.join(name);
+        path.try_exists().with_context(|| format!("look for {}", path.display()))
+    };
     let mut found: Vec<Target> = Vec::new();
     match kind {
         ImageKind::Boot { .. } | ImageKind::VendorBoot | ImageKind::Dtbo | ImageKind::Vbmeta => {
             for name in kind.partitions() {
-                if slotted(name)? {
+                if has_slots && slotted(name)? {
                     found.push(Target { name: name.to_string(), place: Place::Slotted });
+                } else if !has_slots && single(name)? {
+                    // A partition the phone has once: recovery and boot on
+                    // cancro. Written as one whole image, no slot suffix.
+                    found.push(Target { name: name.to_string(), place: Place::Single });
                 }
             }
             if let Some(first) = named.and_then(|named| found.iter().position(|t| t.name == named)) {

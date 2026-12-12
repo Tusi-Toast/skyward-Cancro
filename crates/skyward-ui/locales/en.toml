@@ -35,6 +35,10 @@ december = "December"
 
 # Words more than one page says.
 [common]
+cut = "Cut"
+copy = "Copy"
+select_all = "Select All"
+paste = "Paste"
 unreadable = "Unreadable"
 # Above an error the pages have no words of their own for.
 unexpected = "Something went wrong."

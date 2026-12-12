@@ -9,6 +9,7 @@ use crate::app::{Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use skyward_net::supplicant::Security;
 
 /// How long settings stand unchanged before they are written, so a slider
 /// dragged across the page is written once, after the hand stops.
@@ -55,9 +56,60 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// The WLAN switch: on as the user last left it, so the next start
+    /// brings the WLAN up again.
+    pub wlan_on: bool,
+    /// Networks joined before, newest first, each with its password, so
+    /// the next start joins one again without asking.
+    pub networks: Vec<SavedNetwork>,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
+}
+
+/// A network joined before, and what joining it takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedNetwork {
+    /// Its name as the access point sends it, which need not be UTF-8,
+    /// kept as hex digits.
+    #[serde(with = "as_hex")]
+    pub ssid: Vec<u8>,
+    /// Its name to show.
+    pub name: String,
+    pub security: Security,
+    /// The password; empty for a network that takes none.
+    pub password: String,
+}
+
+impl Default for SavedNetwork {
+    fn default() -> Self {
+        SavedNetwork { ssid: Vec::new(), name: String::new(), security: Security::Open, password: String::new() }
+    }
+}
+
+/// A network's name as the access point sends it, kept as hex digits so
+/// any byte goes into the settings file as text.
+mod as_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        if text.len() % 2 != 0 {
+            return Err(serde::de::Error::custom("a network name is hex digits, two to a byte"));
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(serde::de::Error::custom))
+            .collect()
+    }
 }
 
 /// The install page's options.
@@ -134,6 +186,8 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
+            wlan_on: state.wlan_on,
+            networks: state.networks.clone(),
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -196,6 +250,8 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
+        state.wlan_on = self.wlan_on;
+        state.networks = self.networks.clone();
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
@@ -363,6 +419,31 @@ mod tests {
         assert!(json.get("language").is_none(), "no language is chosen until one is");
         let never = Settings::of(&State { screen_off: SCREEN_OFF.len() - 1, ..State::default() });
         assert_eq!(never.screen_off, 0, "a screen that stays on");
+    }
+
+    #[test]
+    fn a_network_joined_is_kept_with_its_name_as_hex_and_its_password() {
+        let state = State {
+            wlan_on: true,
+            networks: vec![SavedNetwork {
+                ssid: b"Skyward\xe5\xae\xa2\xe5\x8e\x85".to_vec(),
+                name: "Skyward客厅".into(),
+                security: Security::Psk,
+                password: "secret12".into(),
+            }],
+            ..State::default()
+        };
+        let text = Settings::of(&state).text();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["wlan_on"], true);
+        assert_eq!(json["networks"][0]["ssid"], "536b7977617264e5aea2e58e85");
+        assert_eq!(json["networks"][0]["name"], "Skyward客厅");
+        assert_eq!(json["networks"][0]["security"], "psk");
+        assert_eq!(json["networks"][0]["password"], "secret12");
+        let mut back = State::default();
+        Settings::read(&text).unwrap().apply(&mut back);
+        assert_eq!(back.wlan_on, true);
+        assert_eq!(back.networks, state.networks, "the network goes round through the file");
     }
 
     #[test]

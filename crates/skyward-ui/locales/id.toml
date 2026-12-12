@@ -25,6 +25,10 @@ november = "November"
 december = "Desember"
 
 [common]
+cut = "Potong"
+copy = "Salin"
+select_all = "Pilih Semua"
+paste = "Tempel"
 unreadable = "Tidak terbaca"
 unexpected = "Terjadi error."
 try_again = "Coba lagi"

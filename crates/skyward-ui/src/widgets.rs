@@ -1,3 +1,4 @@
+use crate::app::Action;
 use crate::canvas::Canvas;
 use crate::color::{blend_over, mix, over, Rgba};
 use crate::fmt;
@@ -991,7 +992,7 @@ fn chip(t: &Theme, (cx, cy, r): (f32, f32, f32)) -> (Canvas, i32, i32) {
 /// lines as it takes between the screen's margins.
 pub fn toast(c: &mut Canvas, t: &Theme, f: &Fonts, text: &str) {
     let m = &t.m;
-    let px = m.sub_px;
+    let px = m.sub_px * 1.55;
     let (side, line_h) = (m.dp(20.0), m.dp(44.0));
     let lines = wrap(c, &f.heading, text, px, m.w as f32 - m.margin * 2.0 - side * 2.0);
     let widest = lines.iter().map(|line| c.text_width(&f.heading, line, px)).fold(0.0, f32::max);
@@ -1209,17 +1210,17 @@ pub fn cancel_art(t: &Theme) -> (Sprite, Sprite) {
 /// The search field with nothing typed in it, filling `r`: the home page's
 /// bar as it moves to where the search page has its field.
 pub fn search_capsule(c: &mut Canvas, t: &Theme, f: &Fonts, r: Rect, placeholder: &str) {
-    draw_search_field(c, t, f, r.x, r.w, r.y + r.h / 2.0, "", placeholder, false);
+    draw_search_field(c, t, f, r.x, r.w, r.y + r.h / 2.0, "", placeholder, false, false);
 }
 
 /// The search bar opened for typing, from `x` across `w` and centred on
 /// `cy`: the text typed so far, or the placeholder, a button that clears
 /// the text, and the cursor where the typing goes.
 #[allow(clippy::too_many_arguments)]
-pub fn search_field(c: &mut Canvas, t: &Theme, f: &Fonts, x: f32, w: f32, cy: f32, text: &str, placeholder: &str) -> SearchField {
-    let (field, clear, at) = draw_search_field(c, t, f, x, w, cy, text, placeholder, false);
+pub fn search_field(c: &mut Canvas, t: &Theme, f: &Fonts, x: f32, w: f32, cy: f32, text: &str, placeholder: &str, selected: bool) -> SearchField {
+    let (field, clear, at) = draw_search_field(c, t, f, x, w, cy, text, placeholder, false, selected);
     let caret = caret_over(at, |art, dx, dy| {
-        draw_search_field(art, t, f, x - dx, w, cy - dy, text, placeholder, true);
+        draw_search_field(art, t, f, x - dx, w, cy - dy, text, placeholder, true, selected);
     });
     SearchField { field, clear, caret }
 }
@@ -1237,6 +1238,7 @@ fn draw_search_field(
     text: &str,
     placeholder: &str,
     caret: bool,
+    selected: bool,
 ) -> (Rect, Option<Rect>, Rect) {
     let m = &t.m;
     let h = m.search_h;
@@ -1266,6 +1268,12 @@ fn draw_search_field(
     if text.is_empty() {
         c.text_vc(&f.heading, placeholder, tx, cy, px, t.pal.placeholder, None);
     } else {
+        // Select all puts a wash of the accent behind the words.
+        if selected {
+            let tw = c.text_width(&f.heading, shown, px).max(m.dp(4.0));
+            let th = px * 1.3;
+            c.fill_round_rect(tx - m.dp(2.0), cy - th / 2.0, tw + m.dp(4.0), th, m.dp(3.0), t.pal.accent.with_alpha(60));
+        }
         c.text_vc(&f.heading, shown, tx, cy, px, t.pal.text, None);
     }
     let clear = (!text.is_empty()).then(|| {
@@ -1412,6 +1420,44 @@ fn draw_text_field(c: &mut Canvas, t: &Theme, f: &Fonts, x0: f32, top: f32, text
     }
     c.text_vc(&f.heading, shown, x, top + h / 2.0, px, t.pal.text, None);
     at
+}
+
+/// The menu of what can be done with a field's words, shown as a
+/// floating card under it: cut, copy, paste, select all.  Returns where
+/// each choice answers a touch, and the y below the card.
+pub fn field_menu(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    l: crate::lang::Lang,
+    x: f32,
+    top: f32,
+) -> (Vec<(Rect, Action)>, f32) {
+    let m = &t.m;
+    let items: [(&str, Action); 4] = [
+        (l.pick(texts::common::CUT), Action::FieldCut),
+        (l.pick(texts::common::COPY), Action::FieldCopy),
+        (l.pick(texts::common::PASTE), Action::FieldPaste),
+        (l.pick(texts::common::SELECT_ALL), Action::FieldSelectAll),
+    ];
+    let row_h = m.dp(48.0);
+    let pad = m.dp(6.0);
+    let text_w = items
+        .iter()
+        .map(|(word, _)| c.text_width(&f.heading, word, m.sub_px))
+        .fold(0.0f32, f32::max);
+    let w = text_w + m.dp(56.0);
+    let h = row_h * items.len() as f32 + pad * 2.0;
+    // A soft shadow under the card, then the card itself.
+    c.fill_round_rect(x + m.dp(3.0), top + m.dp(3.0), w, h, m.dp(10.0), Rgba::rgb(0, 0, 0).with_alpha(50));
+    c.fill_round_rect(x, top, w, h, m.dp(10.0), t.pal.card);
+    let mut hits = Vec::new();
+    for (k, (word, action)) in items.iter().enumerate() {
+        let row = Rect::new(x + pad, top + pad + k as f32 * row_h, w - pad * 2.0, row_h);
+        c.text(&f.heading, word, row.x + m.dp(18.0), row.y + row_h * 0.66, m.sub_px, t.pal.text, None);
+        hits.push((row, *action));
+    }
+    (hits, top + h + m.dp(8.0))
 }
 
 /// A full-width button in the accent colour, for a page's one action that
@@ -2823,6 +2869,16 @@ pub enum Cap {
     Enter,
     /// Show another layer.
     Show(Layer),
+    /// Type pinyin, or the letters themselves.
+    Chinese,
+    /// Take the hanzi at this place of the candidates shown.
+    Candidate(usize),
+    /// Show the page of candidates before this one.
+    Less,
+    /// Show the next page of candidates.
+    More,
+    /// Hide the keyboard, leaving a strip that brings it back.
+    Hide,
 }
 
 /// The keys between the side keys of each row, per layer. Together the
@@ -2853,14 +2909,107 @@ pub fn keyboard_height(t: &Theme) -> f32 {
     m.dp(KEYBOARD_TOP_DP + 4.0 * KEY_H_DP + 3.0 * KEY_GAP_Y_DP + KEYBOARD_BOTTOM_DP)
 }
 
+/// How tall the strip that brings the keyboard back is, when hidden.
+pub const HIDDEN_BAR_H_DP: f32 = 48.0;
+
+/// The y coordinate of the top of the keyboard area: the keyboard itself
+/// when it is open, or the thin strip that brings it back when hidden.
+pub fn keyboard_top(t: &Theme, hidden: bool) -> f32 {
+    if hidden {
+        t.m.h as f32 - t.m.dp(HIDDEN_BAR_H_DP)
+    } else {
+        t.m.h as f32 - keyboard_height(t)
+    }
+}
+
+/// The thin strip left when the keyboard is hidden: a bar at the bottom
+/// with a chevron that brings the keys back.
+pub fn hidden_bar(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32) {
+    let m = &t.m;
+    let (w, h) = (m.w as f32, m.h as f32 - top);
+    let (panel, ink) = if t.dark {
+        (Rgba::rgb(18, 18, 18), Rgba::rgb(237, 237, 237))
+    } else {
+        (Rgba::rgb(224, 226, 231), Rgba::rgb(0, 0, 0))
+    };
+    c.fill_rect(0.0, top, w, h, panel);
+    // A chevron pointing up in the middle: the keys come back.
+    let (cx, cy) = (w / 2.0, top + h / 2.0);
+    let s = m.dp(8.0);
+    c.line(cx - s, cy + s * 0.4, cx, cy - s * 0.5, m.dp(2.0), ink);
+    c.line(cx, cy - s * 0.5, cx + s, cy + s * 0.4, m.dp(2.0), ink);
+}
+
+/// The pinyin being typed and the hanzi it can be, laid over the page just
+/// above the keys: the letters on a line with the key that turns pinyin
+/// off, then the hanzi on rows, six to a row. Its top is given back so the
+/// page can keep its own content above it.
+pub fn candidates(c: &mut Canvas, t: &Theme, f: &Fonts, bottom: f32, ime: &crate::ime::Pinyin) -> (Vec<(Rect, Cap)>, f32) {
+    let m = &t.m;
+    let (w, pad) = (m.w as f32, m.margin);
+    let ink = t.pal.text;
+    let (list, pages) = ime.candidates();
+    // Only while letters wait or hanzi can be picked: an idle pinyin
+    // keyboard keeps the page whole, its 中/英 key living on the row below.
+    let showing = ime.waiting() || !list.is_empty();
+    if !showing {
+        return (Vec::new(), bottom);
+    }
+    let line_h = m.dp(34.0);
+    let cell_h = m.dp(42.0);
+    let gap = m.dp(6.0);
+    let rows = list.len().div_ceil(6);
+    let height = line_h + rows as f32 * (cell_h + gap) + gap;
+    let top = bottom - height;
+    c.fill_rect(0.0, top, w, height, t.pal.card);
+    let mut out: Vec<(Rect, Cap)> = Vec::new();
+    // The letters wait at the left of their line; the two arrows at its
+    // right turn the pages of hanzi back and forth. The keyboard's own
+    // 中/英 key on the row below turns pinyin on and off; the bar keeps
+    // no second one.
+    let letters = if ime.waiting() { ime.segments() } else { String::new() };
+    let aw = m.dp(34.0);
+    let gap_a = m.dp(6.0);
+    let next = Rect::new(w - pad - aw, top + gap, aw, line_h - gap);
+    let prev = Rect::new(next.x - gap_a - aw, top + gap, aw, line_h - gap);
+    let room = if pages > 1 { prev.x - pad - m.dp(8.0) } else { w - pad * 2.0 - m.dp(8.0) };
+    c.text(&f.heading, &letters, pad, top + line_h * 0.72, m.sub_px * 1.3, t.pal.accent, Some(room));
+    if pages > 1 {
+        // Small filled triangles pointing at the page wanted, as the
+        // keys' arrows are drawn: the typeface carries no ◀ or ▶.
+        let (mx, my) = (next.x + next.w / 2.0, next.y + next.h / 2.0);
+        let s = m.dp(5.5);
+        c.fill_round_rect(next.x, next.y, next.w, next.h, m.dp(KEY_RADIUS_DP), t.pal.search);
+        c.fill_convex(&[(mx - s * 0.7, my - s), (mx + s * 0.9, my), (mx - s * 0.7, my + s)], ink);
+        out.push((next, Cap::More));
+        let (mx, my) = (prev.x + prev.w / 2.0, prev.y + prev.h / 2.0);
+        c.fill_round_rect(prev.x, prev.y, prev.w, prev.h, m.dp(KEY_RADIUS_DP), t.pal.search);
+        c.fill_convex(&[(mx + s * 0.7, my - s), (mx - s * 0.9, my), (mx + s * 0.7, my + s)], ink);
+        out.push((prev, Cap::Less));
+    }
+    // The hanzi and words, six to a row, each a cell of its own.
+    let cell_w = (w - pad * 2.0 - gap * 5.0) / 6.0;
+    for (k, (cand, _)) in list.iter().enumerate() {
+        let (row, col) = (k / 6, k % 6);
+        let x = pad + col as f32 * (cell_w + gap);
+        let y = top + line_h + row as f32 * (cell_h + gap);
+        let r = Rect::new(x, y, cell_w, cell_h);
+        c.fill_round_rect(r.x, r.y, r.w, r.h, m.dp(KEY_RADIUS_DP), t.pal.search);
+        c.text_center(&f.heading, cand, r.x + r.w / 2.0, r.y + r.h / 2.0, m.sub_px * 1.4, ink);
+        out.push((r, Cap::Candidate(k)));
+    }
+    (out, top)
+}
+
 /// The on-screen keyboard across the bottom of the screen, its top at
 /// `top`: four rows of keys in `layer`, `pressed` drawn held down, and the
 /// return key saying what it does; its words in `l`. Returns where each
 /// key answers a touch, the gaps between keys shared out among their
 /// neighbours.
 #[allow(clippy::too_many_arguments)]
-pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: Layer, pressed: Option<Cap>, enter: &str) -> Vec<(Rect, Cap)> {
+pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: Layer, pressed: Option<Cap>, enter: &str, ime: &crate::ime::Pinyin) -> Vec<(Rect, Cap)> {
     let m = &t.m;
+
     let w = m.w as f32;
     let (panel, key, side, ink, shadow) = if t.dark {
         (Rgba::rgb(18, 18, 18), Rgba::rgb(58, 58, 58), Rgba::rgb(38, 38, 38), Rgba::rgb(237, 237, 237), Rgba::rgb(0, 0, 0))
@@ -2907,12 +3056,19 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
     // bar can spare it.
     let inset = m.dp(KEY_WORD_INSET_DP);
     let enter_w = (c.text_width(&f.heading, enter, m.sub_px) + inset * 2.0).clamp(kw * 2.2, kw * 3.6);
-    let space_x = left + side_w + gx + kw + gx;
-    let space_w = w - pad - enter_w - gx - kw - gx - space_x;
+    let comma_x = left + side_w + gx;
+    let zh_w = kw * 0.95;
+    let zh_x = comma_x + kw + gx;
+    let space_x = zh_x + zh_w + gx;
+    let hide_x = w - pad - enter_w - gx - kw;
+    let dot_x = hide_x - gx - kw;
+    let space_w = dot_x - gx - space_x;
     keys.push((Rect::new(left, row_top(3), side_w, kh), switch));
-    keys.push((Rect::new(left + side_w + gx, row_top(3), kw, kh), Cap::Char(',')));
+    keys.push((Rect::new(comma_x, row_top(3), kw, kh), Cap::Char(',')));
+    keys.push((Rect::new(zh_x, row_top(3), zh_w, kh), Cap::Chinese));
     keys.push((Rect::new(space_x, row_top(3), space_w, kh), Cap::Space));
-    keys.push((Rect::new(space_x + space_w + gx, row_top(3), kw, kh), Cap::Char('.')));
+    keys.push((Rect::new(dot_x, row_top(3), kw, kh), Cap::Char('.')));
+    keys.push((Rect::new(hide_x, row_top(3), kw, kh), Cap::Hide));
     keys.push((Rect::new(w - pad - enter_w, row_top(3), enter_w, kh), Cap::Enter));
 
     let radius = m.dp(KEY_RADIUS_DP);
@@ -2932,6 +3088,9 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
         c.fill_round_rect(r.x, r.y, r.w, r.h, radius, fill);
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         match cap {
+            // The candidates' bar draws its own page arrows; the
+            // keyboard's own 中/英 key draws its label below like any key.
+            Cap::Candidate(_) | Cap::Less | Cap::More => {}
             Cap::Char(ch) => {
                 let label = if layer == Layer::Shifted { ch.to_ascii_uppercase() } else { ch };
                 c.text_center(&f.heading, &label.to_string(), cx, cy, glyph_px, ink);
@@ -2940,6 +3099,7 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
             Cap::Enter => c.text_center_in(&f.heading, enter, cx, cy, m.sub_px, Rgba::rgb(255, 255, 255), r.w - inset * 2.0),
             Cap::Show(Layer::Digits) => c.text_center(&f.heading, "123", cx, cy, m.sub_px, ink),
             Cap::Show(Layer::Symbols) => c.text_center(&f.heading, "#+=", cx, cy, m.sub_px, ink),
+            Cap::Chinese => c.text_center(&f.heading, if ime.on() { "\u{4e2d}" } else { "\u{82f1}" }, cx, cy, m.sub_px, ink),
             Cap::Show(_) => c.text_center(&f.heading, "abc", cx, cy, m.sub_px, ink),
             Cap::Shift => {
                 // An upward arrow, solid while the next letter is a capital.
@@ -2975,6 +3135,12 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
                 let (xc, s) = (cx + hw * 0.22, m.dp(3.6));
                 c.line(xc - s, cy - s, xc + s, cy + s, m.dp(1.6), ink);
                 c.line(xc - s, cy + s, xc + s, cy - s, m.dp(1.6), ink);
+            }
+            Cap::Hide => {
+                // A chevron pointing down: the keyboard folds away.
+                let s = m.dp(6.0);
+                c.line(cx - s, cy - s * 0.4, cx, cy + s * 0.5, m.dp(1.6), ink);
+                c.line(cx, cy + s * 0.5, cx + s, cy - s * 0.4, m.dp(1.6), ink);
             }
         }
     }
@@ -3259,7 +3425,7 @@ mod tests {
         let blue = |p: &[u8]| p[2] as i32 - p[0] as i32 > 60;
         for text in ["", "bf"] {
             let mut c = Canvas::new(t.m.w, t.m.dp(120.0) as u32);
-            let field = search_field(&mut c, &t, &f, x, w, cy, text, "搜索功能与分区");
+            let field = search_field(&mut c, &t, &f, x, w, cy, text, "搜索功能与分区", false);
             assert_eq!(ink_box(&c, field.field, blue).0, f32::MAX, "{text:?}: the field is drawn without its cursor");
             // The cursor laid over the field, as the page does while it shows.
             c.lay(&field.caret.art, field.caret.x, field.caret.y, 1.0);
@@ -3461,8 +3627,8 @@ mod tests {
         let enter = |keys: &[(Rect, Cap)]| keys.iter().find(|(_, cap)| *cap == Cap::Enter).unwrap().0;
         let space = |keys: &[(Rect, Cap)]| keys.iter().find(|(_, cap)| *cap == Cap::Space).unwrap().0;
         let top = 2608.0 - keyboard_height(&t);
-        let plain = keyboard(&mut c, &t, &f, Lang::En, top, Layer::Letters, None, "Join");
-        let wide = keyboard(&mut c, &t, &f, Lang::Ru, top, Layer::Letters, None, "Расшифровка");
+        let plain = keyboard(&mut c, &t, &f, Lang::En, top, Layer::Letters, None, "Join", &crate::ime::Pinyin::default());
+        let wide = keyboard(&mut c, &t, &f, Lang::Ru, top, Layer::Letters, None, "Расшифровка", &crate::ime::Pinyin::default());
         assert!(enter(&wide).w > enter(&plain).w && space(&wide).w < space(&plain).w);
         assert_eq!(enter(&wide).x + enter(&wide).w, enter(&plain).x + enter(&plain).w, "from the same right end");
         assert!(space(&wide).w > enter(&wide).w, "and the space bar stays the widest key");
@@ -3490,7 +3656,7 @@ mod tests {
             let enters =
                 [texts::page::DECRYPT, texts::wlan::CONNECT, texts::common::DONE, texts::search::SEARCH, texts::keyboard::ENTER, texts::keyboard::NEW_LINE];
             for enter in enters {
-                keyboard(&mut c, &t, &f, l, 1000.0, Layer::Letters, None, l.pick(enter));
+                keyboard(&mut c, &t, &f, l, 1000.0, Layer::Letters, None, l.pick(enter), &crate::ime::Pinyin::default());
             }
             keypad(&mut c, &t, &f, l, 1000.0, None);
             let slides: Vec<&str> = file["confirm"].as_table().unwrap().values().map(|text| text.as_str().unwrap()).collect();

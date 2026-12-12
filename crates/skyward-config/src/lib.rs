@@ -114,10 +114,26 @@ pub struct Wlan {
     /// where the loader looks in a recovery.
     #[serde(default)]
     pub firmware: Vec<Firmware>,
+    /// A device opened to start the processor the WLAN shares with the rest
+    /// of the radio, which loads its own firmware as it starts: without it
+    /// the driver finds no chip. Its file is held open until the interface
+    /// is there, as the chip is powered down when the last one closes.
+    #[serde(default)]
+    pub chip: Option<Chip>,
+    /// Where the driver's modules are, on a partition the recovery does not
+    /// keep mounted, for a phone whose modules are not in the ramdisk.
+    #[serde(default)]
+    pub module_dirs: Vec<ModuleDir>,
     /// The network interface the driver makes.
     pub interface: String,
     /// The phone's own wpa_supplicant.
     pub supplicant: String,
+    /// A bundle that carries the dynamic linker the supplicant above was
+    /// built against, for a phone whose supplicant is newer than the
+    /// recovery's own: the linker is started first and the supplicant is
+    /// given to it, so the one the recovery carries is never used.
+    #[serde(default)]
+    pub linker: Option<Linker>,
     /// Directories for its LD_LIBRARY_PATH, searched in order and before
     /// the libraries of the vendor interface the phone was built against.
     #[serde(default)]
@@ -138,7 +154,52 @@ pub struct Write {
     pub value: String,
 }
 
-/// The partition holding the firmware images of a phone's processors and
+/// The device that starts the WLAN's processor, and the file that says when
+/// it is up.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Chip {
+    /// The device to open, such as /dev/wcnss_wlan.
+    pub device: String,
+    /// A file that reads as one value once the processor is up, such as the
+    /// state of a subsystem, and the value it reads as then.
+    #[serde(default)]
+    pub ready: Option<Ready>,
+}
+
+/// A file that reads as a value when something is ready.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Ready {
+    pub path: String,
+    pub value: String,
+}
+
+/// A folder of the driver's modules, inside a partition the recovery mounts
+/// read-only while it loads them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModuleDir {
+    pub partition: String,
+    pub path: String,
+}
+
+/// A bundle carrying a dynamic linker, and the supplicant that runs on it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Linker {
+    /// The partition both the bundle and the supplicant are on.
+    pub partition: String,
+    /// The bundle, from the top of that partition, such as
+    /// system/apex/com.android.runtime.apex.
+    pub apex: String,
+    /// Where inside the bundle its libraries are, searched in order and
+    /// before everything else.
+    pub libraries: Vec<String>,
+    /// Where the supplicant's own libraries are, from the top of the
+    /// partition: the system's, and the vendor's, as the phone lays them
+    /// out.
+    #[serde(default)]
+    pub system_libraries: Vec<String>,
+    /// The supplicant, from the top of the partition.
+    pub supplicant: String,
+}/// The partition holding the firmware images of a phone's processors and
 /// radios, which their drivers ask the kernel's firmware loader for, and of
 /// the apps its secure world runs. It is mounted where and as the phone's
 /// own table mounts it, and shown as well at the folder whose image folder

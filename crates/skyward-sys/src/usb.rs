@@ -10,15 +10,19 @@ use std::time::{Duration, Instant};
 
 static MTP: AtomicBool = AtomicBool::new(false);
 
-/// What the port offers while nothing else has it: MTP alone, like the
-/// stock system's own recovery — the computer's OS-descriptor ask only
-/// gets answered for a single-function f_mtp (a composite with adb beside
-/// it fails the ask and is then written off in its usbflags for good, and
-/// the MTP driver never installs). adb lets the port go while file
-/// transfer is on, and comes back through the sideload handler.
+/// What the port offers while nothing else has it: file transfer beside adb,
+/// the way the stock recovery does it.
+///
+/// MTP is the kernel's f_mtp (`/dev/mtp_usb`) and adb takes the one FunctionFS
+/// instance; f_mtp is a kernel function and does not compete for it, so the
+/// two sit together happily. This really works on cancro — the stock TWRP
+/// shows both an ADB interface and an MTP device at the same time. The
+/// earlier attempts failed only because of the identity used: 05C6/036x is
+/// written off in Windows' usbflags, while 18D1/4EE2 (the stock identity)
+/// is recognised and lets both interfaces get drivers.
 pub fn resting() -> &'static str {
     if MTP.load(Ordering::Relaxed) {
-        "mtp"
+        "mtp,adb"
     } else {
         "adb"
     }

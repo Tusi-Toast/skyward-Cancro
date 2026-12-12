@@ -25,6 +25,10 @@ november = "Kasım"
 december = "Aralık"
 
 [common]
+cut = "Kes"
+copy = "Kopyala"
+select_all = "Tümünü Seç"
+paste = "Yapıştır"
 unreadable = "Okunamıyor"
 unexpected = "Bir sorun oluştu."
 try_again = "Tekrar dene"

@@ -4,7 +4,7 @@
 //! stand each time that changes.
 
 use anyhow::{bail, ensure, Context, Result};
-use skyward_config::{Firmware, Wlan as Config};
+use skyward_config::{Chip, Firmware, Linker, Wlan as Config};
 use skyward_net::dhcp::{self, Kept, Lease};
 use skyward_net::http::Servers;
 use skyward_net::iface;
@@ -41,6 +41,12 @@ const WIFI: u32 = 1010;
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the radio's processor may take to come up once asked to.
+const CHIP_WAIT: Duration = Duration::from_secs(25);
+
+/// How long the driver is given to settle after it makes its interface.
+const SETTLE: Duration = Duration::from_secs(4);
 
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -492,6 +498,7 @@ impl Station {
             _ => None,
         };
         let look = link.reach.is_none().then(|| lease.dns.clone());
+        let dns = lease.dns.clone();
         r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);
@@ -500,6 +507,22 @@ impl Station {
             self.probe(dns);
         }
         self.poll_link();
+        // The network is up: the clock is set from a time server, on a
+        // thread of its own, so the pages wait on nothing.
+        self.set_clock(dns);
+    }
+
+    /// Set the system clock from a network time server, on a thread of its
+    /// own, looking the server up in `dns`.
+    fn set_clock(&self, dns: Vec<Ipv4Addr>) {
+        thread::spawn(move || match sync_clock(&dns) {
+            Ok(now) => {
+                let _ = skyward_sys::kmsg(&format!("the clock was set from the network to {now}"));
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the clock was not set from the network: {e:#}"));
+            }
+        });
     }
 
     /// Look how far the network joined reaches, on a thread of its own, the
@@ -620,6 +643,32 @@ impl Station {
     }
 }
 
+/// Set the system clock from a network time server looked up in `dns`,
+/// and give the time it was set to, in Unix milliseconds. Each of a few
+/// well-known names is tried until one answers.
+fn sync_clock(dns: &[Ipv4Addr]) -> Result<u64> {
+    let mut why = None;
+    for host in ["pool.ntp.org", "time.google.com", "ntp.aliyun.com"] {
+        let found = match skyward_net::dns::lookup(host, dns) {
+            Ok(found) => found,
+            Err(e) => {
+                why = Some(e);
+                continue;
+            }
+        };
+        for server in found {
+            match skyward_net::sntp::time(server) {
+                Ok(now) => {
+                    skyward_sys::clock::set(now)?;
+                    return Ok(now);
+                }
+                Err(e) => why = Some(e),
+            }
+        }
+    }
+    Err(why.unwrap_or_else(|| anyhow::anyhow!("no time server is named")))
+}
+
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
 fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
@@ -628,7 +677,24 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for file in &cfg.firmware {
             place(file)?;
         }
-        for path in skyward_modules::load(modules, &cfg.modules)? {
+        // A phone whose radio is started by userspace has to have it up
+        // before its driver is loaded, or the driver finds no chip.
+        let chip = match &cfg.chip {
+            None => None,
+            Some(c) => Some(start_chip(c)?),
+        };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for d in &cfg.module_dirs {
+            let at = Path::new(PARTITIONS).join(&d.partition);
+            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+            // The firmware it carries may have left it mounted already.
+            if !skyward_block::mount::is_mount_point(&at)? {
+                skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(&d.partition), &at)?;
+            }
+            dirs.push(at.join(&d.path));
+        }
+        dirs.extend_from_slice(modules);
+        for path in skyward_modules::load(&dirs, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
         for w in &cfg.writes {
@@ -639,8 +705,42 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
             ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
             thread::sleep(Duration::from_millis(100));
         }
+        // The chip is powered down when the last file opened on it closes,
+        // so it is held until the interface is there, then given back.
+        drop(chip);
     }
     iface::set_up(&cfg.interface, true)
+}
+
+/// Open the device that starts the radio's processor, and wait for the
+/// processor to say it is up. The file is returned so the caller keeps the
+/// chip powered while the driver loads.
+fn start_chip(chip: &Chip) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&chip.device)
+        .with_context(|| format!("open {}", chip.device))?;
+    if let Some(ready) = &chip.ready {
+        let until = Instant::now() + CHIP_WAIT;
+        loop {
+            if let Ok(text) = fs::read_to_string(&ready.path)
+                && text.trim() == ready.value
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "{} did not read {} in {} seconds",
+                ready.path,
+                ready.value,
+                CHIP_WAIT.as_secs()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    skyward_sys::kmsg(&format!("{} is up", chip.device))?;
+    Ok(file)
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the
@@ -655,17 +755,24 @@ fn place(file: &Firmware) -> Result<()> {
         Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let bytes = match &file.partition {
-        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
-        Some(partition) => {
-            let at = Path::new(PARTITIONS).join(partition);
-            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
-            skyward_block::mount::umount(&at)?;
-            read?
-        }
-    };
+        let bytes = match &file.partition {
+            None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
+            Some(partition) => {
+                let at = Path::new(PARTITIONS).join(partition);
+                fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+                // An earlier run, or the driver's modules, may have left it
+                // mounted already; a second mount of it answers "busy".
+                let own = !skyward_block::mount::is_mount_point(&at)?;
+                if own {
+                    skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
+                }
+                let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
+                if own {
+                    skyward_block::mount::umount(&at)?;
+                }
+                read?
+            }
+        };
     match bytes {
         Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
         None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
@@ -681,7 +788,10 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()))
+    // DIR= makes it a directory the socket is made in, one per interface;
+    // a bare path would be the socket itself. The rest is left out where
+    // a build without P2P or SAE would refuse it.
+    fs::write(&settings, format!("ctrl_interface=DIR={}\nupdate_config=0\n", sockets.display()))
         .with_context(|| format!("write {}", settings.display()))?;
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
@@ -693,28 +803,101 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }
-    let mut child = Process::new(&cfg.supplicant)
-        .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
-        .arg(&settings)
-        .env("LD_LIBRARY_PATH", path.join(":"))
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("start {}", cfg.supplicant))?;
-    let until = Instant::now() + SOCKET_WAIT;
-    while !socket.exists() {
-        if let Some(status) = child.try_wait().context("look at wpa_supplicant")? {
-            bail!("wpa_supplicant ended as it started: {status}");
+    // A supplicant built against a newer bionic than the recovery carries is
+    // started through the linker of its own bundle, which is older than it
+    // is never the other way round: the recovery's linker cannot load the
+    // libraries of a newer system, while a newer linker runs older ones.
+    let (program, leading) = match &cfg.linker {
+        None => (PathBuf::from(&cfg.supplicant), Vec::new()),
+        Some(l) => {
+            let at = Path::new(PARTITIONS).join(&l.partition);
+            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+            // The driver's modules may have left it mounted already.
+            if !skyward_block::mount::is_mount_point(&at)? {
+                skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(&l.partition), &at)?;
+            }
+            let opened = Path::new(PARTITIONS).join("linker");
+            // It is left mounted for as long as the recovery runs: mounting
+            // it again on every switch would stack a loop device on top of
+            // the one already there, and the kernel runs out of them.
+            if !skyward_block::mount::is_mount_point(&opened)? {
+                let bundle = at.join(&l.apex);
+                let (offset, length) = payload(&bundle)?;
+                let device = skyward_block::loopdev::attach(&bundle, offset, length)?;
+                fs::create_dir_all(&opened).with_context(|| format!("make {}", opened.display()))?;
+                skyward_block::mount::mount_ro(&device, &opened)?;
+            }
+            for dir in &l.libraries {
+                path.insert(0, opened.join(dir).to_string_lossy().into_owned());
+            }
+            for dir in &l.system_libraries {
+                path.push(at.join(dir).to_string_lossy().into_owned());
+            }
+            let supplicant = at.join(&l.supplicant);
+            skyward_sys::kmsg(&format!("the supplicant runs on {}'s linker", l.apex))?;
+            (opened.join("bin/linker"), vec![supplicant.to_string_lossy().into_owned()])
         }
-        if Instant::now() >= until {
-            end(&mut child, None);
-            bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
+    };
+    // The driver makes the interface before it is ready to be driven: a
+    // supplicant started the moment wlan0 appears joins no interface at all
+    // and ends at once. So it is started again a few seconds later, once.
+    let mut last = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            thread::sleep(SETTLE);
         }
-        thread::sleep(Duration::from_millis(100));
+        let mut child = Process::new(&program)
+            .args(leading.clone())
+            .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
+            .arg(&settings)
+            .env("LD_LIBRARY_PATH", path.join(":"))
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(fs::File::create("/skyward/run/supplicant.log").unwrap_or_else(|_| fs::File::open("/dev/null").expect("devnull"))))
+            .stderr(Stdio::from(fs::File::create("/skyward/run/supplicant.log").unwrap_or_else(|_| fs::File::open("/dev/null").expect("devnull"))))
+            .spawn()
+            .with_context(|| format!("start {}", program.display()))?;
+        let until = Instant::now() + SOCKET_WAIT;
+        let mut ended = None;
+        while !socket.exists() {
+            if let Some(status) = child.try_wait().context("look at wpa_supplicant")? {
+                ended = Some(status);
+                break;
+            }
+            if Instant::now() >= until {
+                end(&mut child, None);
+                bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if ended.is_none() {
+            return Ok(child);
+        }
+        last = ended;
     }
-    Ok(child)
+    bail!("wpa_supplicant ended as it started: {}", last.expect("an attempt ended"))
+}
+
+/// Where the filesystem lies inside a bundle and how long it runs there: a
+/// bundle keeps a short header in front of the image, and the image is not
+/// always the first thing in it.
+fn payload(bundle: &Path) -> Result<(u64, u64)> {
+    let (start, length) = crate::secure::image(bundle)?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(bundle).with_context(|| format!("open {}", bundle.display()))?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut head = vec![0u8; length.min(65536) as usize];
+    file.read_exact(&mut head)?;
+    // A filesystem's superblock carries 0x53ef 1080 bytes in, and a
+    // filesystem starts on a kilobyte boundary.
+    let mut at = 0u64;
+    for p in 1080..head.len().saturating_sub(1) {
+        if head[p] == 0x53 && head[p + 1] == 0xef && (p - 1080) % 1024 == 0 {
+            at = (p - 1080) as u64;
+            break;
+        }
+    }
+    Ok((start + at, length - at))
 }
 
 /// End the supplicant: asked to, where it can be, and killed after a while.

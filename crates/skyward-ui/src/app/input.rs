@@ -97,7 +97,7 @@ impl App {
                 } else if let Some((p, top)) = on_strip {
                     p.hits.iter().find(|h| h.rect.contains(x, y - top)).map(|h| (h.action, Rect { y: h.rect.y + top, ..h.rect }))
                 } else if self.screen() != Screen::Controls
-                    && !self.frame.as_ref().and_then(|fr| fr.hit(x, y + scroll)).is_some_and(|h| matches!(h.action, Action::AvatarTap))
+                    && !self.frame.as_ref().and_then(|fr| fr.hit(x, y + scroll)).is_some()
                     && y < t.m.content_top - m.dp(8.0)
                 {
                     // 状态栏加标题栏（直到内容开始之前的那一整块）到处都能
@@ -107,8 +107,8 @@ impl App {
                     // 控制中心自己必须排除：它的圆钮和亮度条就画在卡片
                     // 上半部（y≈125~470），全落在这块热区里。若不排除，
                     // 点任何按钮都会被当成「再下拉」吞掉，一个都按不动。
-                    // 关于页的头像也压在这块热区里，但连点它是彩蛋入口，
-                    // 不能当成下拉吞掉。
+                    // 热区里有任何真实命中（搜索框、X 按钮、长按菜单等）
+                    // 一律不当下拉——手指落在控件上就是要点控件。
                     self.drag = Drag::PullDown { x0: x, y0: y, dy: 0.0 };
                     return fx;
                 } else {
@@ -233,11 +233,58 @@ impl App {
                 Drag::Idle => {}
             },
             Touch::Up => match std::mem::replace(&mut self.drag, Drag::Idle) {
-                Drag::Press { action: Some(a), .. } => {
+                Drag::Press { action: Some(a), at, .. } => {
                     if let Some(p) = &mut self.row_press {
                         p.lift(now);
                     }
-                    fx.extend(self.act(a, now));
+                    // A hold of a text field asks for its menu; a tap on it
+                    // leaves the words be, and a double-tap selects them all
+                    // and opens the menu, as on a phone.
+                    if a == Action::FieldMenu && now.saturating_sub(at) < FIELD_HOLD_MS {
+                        self.state.kb_hidden = false;
+                        if let Some(prev) = self.last_field_tap {
+                            if now.saturating_sub(prev) < 350 {
+                                // Double-tap: select all and open the menu.
+                                self.last_field_tap = None;
+                                self.state.field_selected = true;
+                                self.state.field_menu = true;
+                                self.dirty = true;
+                                return fx;
+                            }
+                        }
+                        self.last_field_tap = Some(now);
+                        if self.state.field_menu {
+                            self.state.field_menu = false;
+                            self.state.field_selected = false;
+                            self.dirty = true;
+                        }
+                    } else if matches!(a, Action::TypeInto(_)) && now.saturating_sub(at) >= FIELD_HOLD_MS {
+                        // A hold of a text field of the page that adds a
+                        // network asks for its menu, as the search's own
+                        // field does.
+                        self.state.kb_hidden = false;
+                        fx.extend(self.act(a, now));
+                        self.state.field_menu = true;
+                        self.dirty = true;
+                    } else if matches!(a, Action::TypeInto(_)) {
+                        // A double-tap on a field of the page that adds a
+                        // network selects all and opens its menu too.
+                        self.state.kb_hidden = false;
+                        if let Some(prev) = self.last_field_tap {
+                            if now.saturating_sub(prev) < 350 {
+                                self.last_field_tap = None;
+                                fx.extend(self.act(a, now));
+                                self.state.field_selected = true;
+                                self.state.field_menu = true;
+                                self.dirty = true;
+                                return fx;
+                            }
+                        }
+                        self.last_field_tap = Some(now);
+                        fx.extend(self.act(a, now));
+                    } else {
+                        fx.extend(self.act(a, now));
+                    }
                     // A tap that lands on a row gives the finger a click, as
                     // the phone's own interface does. The strength slider
                     // moves and the long-press gestures add their own tap,

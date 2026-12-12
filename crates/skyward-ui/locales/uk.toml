@@ -25,6 +25,10 @@ november = "листопада"
 december = "грудня"
 
 [common]
+cut = "Вирізати"
+copy = "Копіювати"
+select_all = "Виділити все"
+paste = "Вставити"
 unreadable = "Не читається"
 unexpected = "Сталася помилка."
 try_again = "Повторити"

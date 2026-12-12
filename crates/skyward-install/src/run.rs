@@ -46,6 +46,11 @@ const DATA: &str = "/data";
 const BINARY: &str = "/tmp/update-binary";
 const API_VERSION: &str = "3";
 const RETRY: &str = "retry";
+/// A package whose own install script is rewritten for the old updater
+/// that cannot run it. Other entries are copied byte for byte from the
+/// served package, so this is quick even for a whole ROM.
+const CLEANED: &str = "/tmp/script-package.zip";
+const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
 
 /// Scripts written for other recoveries start with the shell they find
 /// here, and look for programs where those recoveries keep them.
@@ -115,6 +120,7 @@ impl Installer {
         let worker = Worker::start("installer", move |events| {
             let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin };
             let outcome = work(&mut ctx);
+            mark(&format!("install ended: {outcome:?}"));
             let _ = kmsg(&format!("install: {outcome:?}"));
             ctx.send(Event::Finished(outcome));
         })?;
@@ -288,12 +294,18 @@ enum Done {
 /// Install the package the computer offers. `rescue` tells the computer
 /// how the install went, as rescue does, where sideload only says the
 /// package was read.
-fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, rescue: bool) -> (Outcome, Connection<Endpoints>) {
+fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, _rescue: bool) -> (Outcome, Connection<Endpoints>) {
     mark("the computer offers a package");
     let _ = kmsg(&format!("install: {} bytes offered in blocks of {}", offer.size, offer.block_size));
-    let ending = |outcome: &Outcome| match (rescue, outcome) {
-        (true, Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::SystemInstalled { .. }) | (false, _) => adb::DONE,
-        (true, _) => adb::FAILED,
+    // What the computer is told the transfer came to. A sideload says it read
+    // the package, which it did even when installing it went wrong; but a read
+    // that stopped before the package was in says `FAILED`, so that a phone
+    // which gave up is not taken for one that finished — `adb` reads a `DONE`
+    // it never got as a transfer that went through.
+    let ending = |outcome: &Outcome| match outcome {
+        Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::SystemInstalled { .. } => adb::DONE,
+        Outcome::Refused(_) | Outcome::Failed(_) => adb::FAILED,
+        _ => adb::DONE,
     };
     if let Err(e) = offer.check() {
         let outcome = failed(anyhow!(e));
@@ -492,8 +504,10 @@ pub(crate) fn mark(what: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let line = format!("{now} {what}\n");
     // The folder may not be there on a data partition made anew, and the
-    // ramdisk's own goes with the restart a hang leads to.
-    for dir in ["/data/local/tmp", "/data", "/tmp"] {
+    // ramdisk's own goes with the restart a hang leads to. Internal storage
+    // is there for the computer to read over MTP alone, so the stage is kept
+    // where a phone with no adb can still be looked at.
+    for dir in ["/data/local/tmp", "/data", "/tmp", "/sdcard"] {
         let _ = fs::create_dir_all(dir);
         let path = Path::new(dir).join("skyward-install-stage.txt");
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
@@ -875,13 +889,18 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 /// they are.
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
     let dir = Path::new(skyward_block::BY_NAME);
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    // A super that does not read lists no partition to write into.
-    let logical = skyward_vab::slot_names(slot).unwrap_or_else(|e| {
-        let _ = kmsg(&format!("install: super lists no logical partitions: {e:#}"));
-        Vec::new()
-    });
-    let all = image::targets(image.kind, file_name.map(image::named), dir, &logical)?;
+    // A phone without slots (e.g. cancro) has its partitions once, in
+    // /dev/block/by-name. They can still be flashed: boot and recovery
+    // live there as single partitions. Only an A/B phone names slots.
+    let slot = skyward_vab::current_slot().ok().flatten();
+    let logical = match slot {
+        Some(slot) => skyward_vab::slot_names(slot).unwrap_or_else(|e| {
+            let _ = kmsg(&format!("install: super lists no logical partitions: {e:#}"));
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    let all = image::targets(image.kind, file_name.map(image::named), dir, &logical, slot.is_some())?;
     let state = skyward_vab::snapshot_state()?;
     let partitions: Vec<Target> = all.iter().filter(|t| state == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
     if partitions.is_empty() {
@@ -913,11 +932,17 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         Place::Single => {
             ensure!(slots.is_empty(), "{partition} is in no slot, and was sent to {slots:?}");
             let device = dir.join(&partition);
-            image::check_super(&mut image::Expanded::new(&mut file, layout), skyward_block::size_bytes(&device)?)?;
+            // Only super needs its geometry checked against the image;
+            // recovery and boot on a phone without slots are written
+            // whole, the way fastboot writes them.
+            if partition != "super" {
+                image::check_super(&mut image::Expanded::new(&mut file, layout), skyward_block::size_bytes(&device)?)?;
+            }
             detach_once(ctx)?;
-            write_image(ctx, &mut file, layout, &[device], false)?;
+            write_image(ctx, &mut file, layout, &[device], partition != "super")?;
         }
         Place::Logical => {
+            let slot = slot.context("a logical partition needs a phone with slots")?;
             ensure!(slots == [slot], "{partition} is a logical partition of slot {slot:?}, and was sent to {slots:?}");
             skyward_vab::can_remake(slot, &partition, layout.size)?;
             detach_once(ctx)?;
@@ -1021,7 +1046,8 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     // a zip that installs itself still runs, mapping nothing and keeping
     // nothing, as the recoveries its script was written for do.
     let slot = skyward_vab::current_slot()?;
-    extract_script()?;
+    let package = package_for_script()?;
+    extract_script(package)?;
     shell_at_sbin()?;
     let kept = match slot {
         Some(slot) => hold(ctx, slot)?,
@@ -1046,7 +1072,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     };
     let mounted = skyward_block::mount::mount_ids()?;
     mark("script starts");
-    let ran = run_binary(ctx);
+    let ran = run_binary(ctx, package);
     mark("script ended");
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
@@ -1081,9 +1107,62 @@ fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// Where the updater reads the package from: the served one, or a copy
+/// whose install script has been made safe for an old updater. A script
+/// from the 2015 CM/IUNI era uses set_metadata with capabilities and
+/// SELinux labels; that updater dies with SIGSEGV on this kernel once it
+/// walks a whole /system with them. Those lines only set permissions and
+/// labels that the system fixes itself at first boot, so leaving them out
+/// lets the package flash and boot. Every other entry is copied in its
+/// original compressed form, which takes a moment even for a 700 MB zip.
+fn package_for_script() -> Result<&'static str> {
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?))
+        .context("read the package")?;
+    let script = match zip.by_name(UPDATER_SCRIPT) {
+        Ok(f) => f,
+        Err(_) => return Ok(fuse::PACKAGE),
+    };
+    let mut script = script;
+    let mut original = String::new();
+    script.read_to_string(&mut original).context("read the updater script")?;
+    drop(script);
+    let cleaned: String = original
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("set_metadata(") && !line.starts_with("set_metadata_recursive(")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    if cleaned == original {
+        return Ok(fuse::PACKAGE);
+    }
+    let removed = original.lines().count() - cleaned.lines().count();
+    let _ = kmsg(&format!("install: {removed} set_metadata lines left out for the old updater"));
+
+    let _ = fs::remove_file(CLEANED);
+    let source = File::open(fuse::PACKAGE).context("open the package to copy")?;
+    let mut from = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, source)).context("read the package to copy")?;
+    let out = File::create(CLEANED).context("make the rewritten package")?;
+    let mut to = zip::ZipWriter::new(out);
+    let options = zip::write::SimpleFileOptions::default();
+    for i in 0..from.len() {
+        let name = from.by_index(i).context("read an entry's name")?.name().to_string();
+        if name == UPDATER_SCRIPT {
+            to.start_file(name, options).context("start the rewritten script")?;
+            to.write_all(cleaned.as_bytes()).context("write the rewritten script")?;
+        } else {
+            let entry = from.by_index(i).context("read an entry to copy")?;
+            to.raw_copy_file(entry).context("copy an entry as it is")?;
+        }
+    }
+    to.finish().context("finish the rewritten package")?;
+    Ok(CLEANED)
+}
+
 /// Put the zip's install script where it runs from, for anyone to run.
-fn extract_script() -> Result<()> {
-    let zip = File::open(fuse::PACKAGE).context("open the package")?;
+fn extract_script(package: &str) -> Result<()> {
+    let zip = File::open(package).context("open the package")?;
     let mut zip = zip::ZipArchive::new(BufReader::new(zip)).context("read the zip directory")?;
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     match fs::remove_file(BINARY) {
@@ -1143,13 +1222,13 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, package: &str) -> Result<(i32, bool)> {
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
     let (requests_read, requests_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
     let fd = requests_write.as_raw_fd();
     let mut command = std::process::Command::new(BINARY);
-    command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
+    command.args([API_VERSION, &fd.to_string(), package]);
     // A script started again after a restart cut it off is told so, as
     // Android's own recovery tells it, to pick up where it was.
     if ctx.origin == (Origin::Asked { retry: true }) {

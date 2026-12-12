@@ -17,12 +17,13 @@ use crate::search;
 use crate::term::{self, Term};
 use crate::texts;
 use crate::theme::Theme;
+use crate::widgets::Cap;
 
 /// When this build was made. Kept as a plain source constant: cargo's env
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-12-05 20:35";
+const BUILD_TIME: &str = "2026-12-12 15:18";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};
@@ -950,10 +951,17 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     let mut pattern = None;
     let bottom = match keys {
         Keys::Letters => {
-            let top = m.h as f32 - widgets::keyboard_height(t);
-            let caps = widgets::keyboard(&mut c, t, f, l, top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT));
-            if !checking {
-                out.extend(caps.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
+            let top = widgets::keyboard_top(t, s.kb_hidden);
+            if s.kb_hidden {
+                widgets::hidden_bar(&mut c, t, f, top);
+                if !checking {
+                    out.push(Hit { rect: Rect::new(0.0, top, m.w as f32, m.h as f32 - top), action: Action::Type(Cap::Hide) });
+                }
+            } else {
+                let caps = widgets::keyboard(&mut c, t, f, l, top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT), &s.ime);
+                if !checking {
+                    out.extend(caps.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
+                }
             }
             top
         }
@@ -1838,10 +1846,16 @@ pub fn wipe(cx: &Ctx) -> Frame {
 }
 
 /// A page laid out above the on-screen keyboard: where the keyboard's top
-/// is, and its keys as touch targets.
+/// is, and its keys as touch targets.  When the keyboard is hidden, a
+/// thin strip that brings it back stands in its place.
 fn keyboard_hits(c: &mut Canvas, t: &Theme, f: &Fonts, s: &State, enter: &str, out: &mut Vec<Hit>) -> f32 {
-    let top = t.m.h as f32 - widgets::keyboard_height(t);
-    let keys = widgets::keyboard(c, t, f, s.lang, top, s.layer, s.key_held(), enter);
+    let top = widgets::keyboard_top(t, s.kb_hidden);
+    if s.kb_hidden {
+        widgets::hidden_bar(c, t, f, top);
+        out.push(Hit { rect: Rect::new(0.0, top, t.m.w as f32, t.m.h as f32 - top), action: Action::Type(Cap::Hide) });
+        return top;
+    }
+    let keys = widgets::keyboard(c, t, f, s.lang, top, s.layer, s.key_held(), enter, &s.ime);
     out.extend(keys.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
     top
 }
@@ -1855,11 +1869,11 @@ pub fn search(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let mut out = Vec::new();
     let (at, cancel) = widgets::search_layout(t);
-    let field = widgets::search_field(&mut c, t, f, at.x, at.w, at.y + at.h / 2.0, &s.search, l.pick(texts::search::HINT));
+    let field = widgets::search_field(&mut c, t, f, at.x, at.w, at.y + at.h / 2.0, &s.search, l.pick(texts::search::HINT), s.field_selected);
     widgets::cancel_button(&mut c, t, cancel);
     out.push(Hit { rect: cancel, action: Action::CloseSearch });
     let top = field.field.y + field.field.h + m.dp(12.0);
-    let kb_top = m.h as f32 - widgets::keyboard_height(t);
+    let kb_top = widgets::keyboard_top(t, s.kb_hidden);
     if s.search.trim().is_empty() {
         widgets::footnote(&mut c, t, f, top, l.pick(texts::search::HOW));
     } else {
@@ -1871,14 +1885,34 @@ pub fn search(cx: &Ctx) -> Frame {
             let rows: Vec<Row> = found.iter().map(|e| Row::new(l.pick(e.title)).subtitle(l.pick(e.place))).collect();
             let list = widgets::list(&mut c, t, f, top, &rows);
             // The keyboard covers what does not fit above it.
-            let shown = list.rows.iter().zip(&found).filter(|(r, _)| r.y + r.h <= kb_top);
+            let shown = list.rows.iter().zip(&found).filter(|(r, _)| r.y + r.h <= kb_top - m.dp(200.0));
             out.extend(shown.map(|(&rect, e)| Hit { rect, action: Action::Open(e.screen) }));
         }
     }
     let find = l.pick(texts::search::SEARCH);
-    keyboard_hits(&mut c, t, f, s, find, &mut out);
+    // The pinyin and its hanzi sit over the page, just above whatever is
+    // at the foot — the keyboard, or the thin strip when it is hidden.
+    // Keeping them drawn while hidden lets a candidate still be chosen.
+    let (cands, _top) = widgets::candidates(&mut c, t, f, kb_top - m.dp(6.0), &s.ime);
+    out.extend(cands.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
+    if s.kb_hidden {
+        // A thin strip at the foot that brings the keys back.
+        widgets::hidden_bar(&mut c, t, f, kb_top);
+        out.push(Hit { rect: Rect::new(0.0, kb_top, m.w as f32, m.h as f32 - kb_top), action: Action::Type(Cap::Hide) });
+    } else {
+        keyboard_hits(&mut c, t, f, s, find, &mut out);
+    }
+    // A hold of the field opens the menu of what can be done with its
+    // words.  FieldMenu goes first so the clear button inside it, pushed
+    // after, still answers: Frame::hit finds the last registered first.
+    out.push(Hit { rect: field.field, action: Action::FieldMenu });
     if let Some(rect) = field.clear {
         out.push(Hit { rect, action: Action::ClearSearch });
+    }
+    // The field's edit menu floats over the page under the field.
+    if s.field_menu {
+        let (hits, _below) = widgets::field_menu(&mut c, t, f, l, at.x, field.field.y + field.field.h + m.dp(6.0));
+        out.extend(hits.into_iter().map(|(rect, action)| Hit { rect, action }));
     }
     Frame { back: false, header: false, caret: Some(field.caret), ..Frame::new(t, c, out, find, 0.0) }
 }
@@ -2921,10 +2955,15 @@ pub fn wlan_password(cx: &Ctx) -> Frame {
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, &network.name);
     let shown = if s.show_password { s.password.clone() } else { "•".repeat(s.password.chars().count()) };
-    let (y, caret) = widgets::text_field(&mut c, t, f, y, &shown);
-    let show = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::wlan::SHOW_PASSWORD)).trail(Trail::Switch(s.show_password))]);
+    let (below, caret) = widgets::text_field(&mut c, t, f, y, &shown);
+    out.push(Hit { rect: Rect::new(t.m.margin, y, t.m.w as f32 - t.m.margin * 2.0, t.m.dp(56.0)), action: Action::FieldMenu });
+    let show = widgets::list(&mut c, t, f, below + t.m.card_gap, &[Row::new(l.pick(texts::wlan::SHOW_PASSWORD)).trail(Trail::Switch(s.show_password))]);
     out.extend(hits(&show.rows, &[Action::Toggle(Switch::ShowPassword)]));
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
+    if s.field_menu {
+        let (menu, _below) = widgets::field_menu(&mut c, t, f, l, t.m.margin, below + t.m.dp(6.0));
+        out.extend(menu.into_iter().map(|(rect, action)| Hit { rect, action }));
+    }
     Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::wlan::ENTER_PASSWORD), top) }
 }
 
@@ -2960,6 +2999,10 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
         out.extend(hits(&show.rows, &[Action::Toggle(Switch::ShowPassword)]));
     }
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
+    if s.field_menu {
+        let (menu, _below) = widgets::field_menu(&mut c, t, f, l, m.margin, below + m.dp(6.0));
+        out.extend(menu.into_iter().map(|(rect, action)| Hit { rect, action }));
+    }
     if !a.choosing {
         return Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) };
     }
@@ -3215,7 +3258,12 @@ pub fn rename(cx: &Ctx) -> Frame {
     let top = t.m.content_top;
     let (y, caret) = widgets::text_field(&mut c, t, f, top, &s.new_name);
     widgets::footnote(&mut c, t, f, y, l.pick(texts::files::RENAME_NOTE));
+    out.push(Hit { rect: Rect::new(t.m.margin, top, t.m.w as f32 - t.m.margin * 2.0, t.m.dp(56.0)), action: Action::FieldMenu });
     keyboard_hits(&mut c, t, f, s, l.pick(texts::common::DONE), &mut out);
+    if s.field_menu {
+        let (hits, _below) = widgets::field_menu(&mut c, t, f, l, t.m.margin, y + t.m.dp(6.0));
+        out.extend(hits.into_iter().map(|(rect, action)| Hit { rect, action }));
+    }
     Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::files::RENAME), top) }
 }
 

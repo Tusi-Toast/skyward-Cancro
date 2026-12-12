@@ -25,6 +25,10 @@ november = "novembre"
 december = "dicembre"
 
 [common]
+cut = "Taglia"
+copy = "Copia"
+select_all = "Seleziona tutto"
+paste = "Incolla"
 unreadable = "Illeggibile"
 unexpected = "Si è verificato un errore."
 try_again = "Riprova"

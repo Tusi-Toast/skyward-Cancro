@@ -182,7 +182,7 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
 }
 
 /// Where the filesystem lies inside a bundle.
-fn image(file: &Path) -> Result<(u64, u64)> {
+pub fn image(file: &Path) -> Result<(u64, u64)> {
     let f = fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
     let mut bundle = zip::ZipArchive::new(f).with_context(|| format!("read what is in {}", file.display()))?;
     let entry = bundle.by_name(BUNDLE_IMAGE).with_context(|| format!("{} holds no {BUNDLE_IMAGE}", file.display()))?;

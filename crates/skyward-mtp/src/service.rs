@@ -79,10 +79,11 @@ impl Service {
         let thread = thread::Builder::new()
             .name("mtp".into())
             .spawn(move || {
-                // 内核的 f_mtp 自己应答电脑的描述符与驱动绑定询问，不用谁
-                // 写什么进去：/dev/mtp_usb 打开就能用，读它要等电脑配置了
-                // 功能才开始——所以打开一次就够，等的这些时候电话说的话
-                // 照常收下。
+                // The kernel's f_mtp answers the computer's descriptors and
+                // driver binding itself: opening /dev/mtp_usb is enough. It
+                // is a kernel function, so it does not take the FunctionFS
+                // instance adb uses — the two sit together, as in the stock
+                // recovery, once the port is offered as mtp,adb.
                 let mut mail = Mailbox { asked, pending: VecDeque::new(), stop: closing.clone() };
                 let mut port = Port::open(mail.asked.fd(), closing.clone(), tid.clone())?;
                 kmsg("mtp: the kernel's function is open")?;

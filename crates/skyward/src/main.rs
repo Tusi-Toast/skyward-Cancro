@@ -954,8 +954,9 @@ fn identify(path: &Path) -> Result<()> {
             {
                 use skyward_install::image::{named, targets};
                 let name = path.file_name().and_then(|name| name.to_str()).map(named);
-                let logical = skyward_vab::slot_names(booted_slot()?)?;
-                for target in targets(image.kind, name, Path::new(skyward_block::BY_NAME), &logical)? {
+                let slot = skyward_vab::current_slot().ok().flatten();
+                let logical = slot.map(|s| skyward_vab::slot_names(s)).transpose()?.unwrap_or_default();
+                for target in targets(image.kind, name, Path::new(skyward_block::BY_NAME), &logical, slot.is_some())? {
                     println!("for {}, {:?}", target.name, target.place);
                 }
             }

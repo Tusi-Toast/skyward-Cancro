@@ -15,6 +15,9 @@ mod android {
 
     const GET_FREE: u32 = 0x4C82;
     const CONFIGURE: u32 = 0x4C0A;
+    /// What the kernels before 5.8 take instead: the file, then its place.
+    const SET_FD: u32 = 0x4C00;
+    const SET_STATUS64: u32 = 0x4C04;
 
     /// The device only ever reads. It stays pointed at the file until the
     /// recovery ends, which is as long as anything mounted from it lasts.
@@ -69,7 +72,26 @@ mod android {
         config.info.size_limit = length;
         config.info.flags = READ_ONLY;
         if unsafe { libc::ioctl(device.as_raw_fd(), CONFIGURE as libc::Ioctl, &mut config) } < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("point {} at {}", path.display(), file.display()));
+            // LOOP_CONFIGURE came in with 5.8; the 3.4 kernels of phones
+            // this old answer EINVAL to it and want the two older calls,
+            // the file first and then where in it the device starts.
+            let failed = std::io::Error::last_os_error();
+            match failed.raw_os_error() {
+                Some(libc::EINVAL) | Some(libc::ENOTTY) | Some(libc::EOPNOTSUPP) => {}
+                _ => return Err(failed).with_context(|| format!("point {} at {}", path.display(), file.display())),
+            }
+            if unsafe { libc::ioctl(device.as_raw_fd(), SET_FD as libc::Ioctl, backing.as_raw_fd()) } < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("point {} at {}", path.display(), file.display()));
+            }
+            let mut older: Info = unsafe { std::mem::zeroed() };
+            older.offset = offset;
+            older.size_limit = length;
+            older.flags = READ_ONLY;
+            if unsafe { libc::ioctl(device.as_raw_fd(), SET_STATUS64 as libc::Ioctl, &older) } < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("place {} at {offset} of {}", path.display(), file.display()));
+            }
         }
         Ok(path)
     }

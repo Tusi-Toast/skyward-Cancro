@@ -88,13 +88,14 @@ impl Term {
                     None => ch.to_string().into_bytes(),
                 }
             }
+            Cap::Chinese | Cap::Candidate(_) | Cap::Less | Cap::More => Vec::new(),
             Cap::Space if ctrl => vec![0],
             Cap::Space => vec![b' '],
             // What a terminal's backspace sends, which the line discipline
             // and the shell both take as erasing.
             Cap::Backspace => vec![0x7f],
             Cap::Enter => vec![b'\r'],
-            Cap::Shift | Cap::Show(_) => {
+            Cap::Shift | Cap::Show(_) | Cap::Hide => {
                 self.ctrl = ctrl;
                 Vec::new()
             }

@@ -4,8 +4,10 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 
-/// How a network is protected, as a scan finds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// How a network is protected, as a scan finds it. Kept in the settings
+/// file by name, so a later version reads it the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Security {
     Open,
     /// Enhanced Open: encrypted, and joined with no password.

@@ -37,6 +37,12 @@ pub struct State {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// The WLAN switch, as the user last left it: the next start brings
+    /// the WLAN up again while this is on.
+    pub wlan_on: bool,
+    /// Networks joined before, newest first, with their passwords, which
+    /// a later start joins again without asking.
+    pub networks: Vec<crate::settings::SavedNetwork>,
     pub reboot: usize,
     /// What the wipe page has chosen, by place in [`WIPES`].
     pub wipe: [bool; WIPES.len()],
@@ -127,6 +133,18 @@ pub struct State {
     pub code: String,
     /// What is typed in the search field.
     pub search: String,
+    /// Whether the keyboard types pinyin, and what it has typed of it.
+    pub ime: crate::ime::Pinyin,
+    /// The words a field's cut or copy took, for another field's paste.
+    pub clipboard: String,
+    /// The menu of what can be done with a field's words, shown under it
+    /// while it waits for a choice.
+    pub field_menu: bool,
+    /// All of the field's words are selected: typing replaces them.
+    pub field_selected: bool,
+    /// The on-screen keyboard is hidden, its place taken by a thin strip
+    /// that brings it back.
+    pub kb_hidden: bool,
     /// The on-screen keyboard's layer.
     pub layer: Layer,
     /// The key of the on-screen keyboard, or the choice of a list open over
@@ -222,6 +240,8 @@ impl Default for State {
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,
+            wlan_on: false,
+            networks: Vec::new(),
             reboot: 0,
             wipe: [false; WIPES.len()],
             cache_partition: false,
@@ -261,6 +281,11 @@ impl Default for State {
             data: Data::Closed,
             code: String::new(),
             search: String::new(),
+            ime: crate::ime::Pinyin::default(),
+            clipboard: String::new(),
+            field_menu: false,
+            field_selected: false,
+            kb_hidden: false,
             layer: Layer::Letters,
             held: None,
             files: Folder::new("/"),

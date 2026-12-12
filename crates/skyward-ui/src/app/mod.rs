@@ -328,6 +328,16 @@ pub enum Action {
     TermKey(TermKey),
     /// Empty the search field.
     ClearSearch,
+    /// Hold the text field down for what can be done with its words.
+    FieldMenu,
+    /// Cut all of the field's words to the clipboard.
+    FieldCut,
+    /// Copy all of the field's words to the clipboard.
+    FieldCopy,
+    /// Add the clipboard's words to the end of the field.
+    FieldPaste,
+    /// Select all of the field's words.
+    FieldSelectAll,
     /// Leave the search, by the round button beside its field.
     CloseSearch,
     /// Open the file manager's entry at this place in the folder: a folder
@@ -726,6 +736,9 @@ const MORPH_BODY_MS: (u64, u64) = (380, 120);
 /// settings' rows do; a finger moving on before then scrolls the page, and
 /// the row never shows pressed.
 const ROW_PRESS_DELAY_MS: u64 = 90;
+/// How long a finger rests on a text field before it asks for the menu of
+/// what can be done with its words.
+const FIELD_HOLD_MS: u64 = 500;
 /// The spring a row held down darkens on, and fades back on once let go:
 /// critically damped, fitted to frames of the stock settings on a Xiaomi
 /// 17 Ultra.
@@ -1169,6 +1182,9 @@ pub struct App {
     /// it: letting go must not turn it back off, however long that took.
     /// The time-based guard cannot do this for a slow wake.
     woke_by_power: bool,
+    /// The last time a text field was tapped, for telling a double-tap
+    /// from two single ones.
+    last_field_tap: Option<u64>,
     /// The page scrolling of its own accord, to show the control the keys
     /// moved to or to fold its search bar whole or not at all: where it
     /// comes to rest, and the spring taking it there.
@@ -1330,6 +1346,7 @@ impl App {
             chord: None,
             hold: None,
             woke_by_power: false,
+            last_field_tap: None,
             seek: None,
             knob: None,
             adjusting: false,

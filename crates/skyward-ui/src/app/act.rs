@@ -71,13 +71,27 @@ impl App {
                 }
             }
             // The switch moves at once; the runtime then tells how the WLAN
-            // came up, or went off.
+            // came up, or went off. The user's wish is kept, so the next
+            // start brings the WLAN up again; coming up joins the newest
+            // network kept, if any.
             Action::Toggle(Switch::Wlan) => {
                 let w = self.state.wlan.as_mut().expect("the WLAN switch shows on a phone whose WLAN is brought up");
                 let on = matches!(w.power, Power::Off | Power::Failed(_));
                 *w = Wlan { power: if on { Power::Starting } else { Power::Off }, ..Wlan::default() };
+                self.state.wlan_on = on;
                 self.refresh();
-                return vec![Effect::Wlan(on)];
+                let mut fx = vec![Effect::Wlan(on)];
+                if on
+                    && let Some(n) = self.state.networks.first().cloned()
+                {
+                    fx.push(Effect::JoinWlan {
+                        ssid: n.ssid,
+                        name: n.name,
+                        security: n.security,
+                        password: Secret(n.password),
+                    });
+                }
+                return fx;
             }
             // The zone the system's gave the clock stays as the one chosen,
             // where it is one the pages list.
@@ -373,6 +387,45 @@ impl App {
                 self.edits += 1;
                 self.refresh();
             }
+            Action::FieldMenu => {
+                self.state.field_menu = true;
+                self.state.kb_hidden = false;
+                self.refresh();
+            }
+            Action::FieldCut => {
+                let text = self.typing().clone();
+                self.state.clipboard = text;
+                self.typing().clear();
+                self.state.field_menu = false;
+                self.state.field_selected = false;
+                self.edits += 1;
+                self.refresh();
+            }
+            Action::FieldCopy => {
+                let text = self.typing().clone();
+                self.state.clipboard = text;
+                self.state.field_menu = false;
+                self.state.field_selected = false;
+                self.refresh();
+            }
+            Action::FieldPaste => {
+                if self.state.field_selected {
+                    self.typing().clear();
+                    self.state.field_selected = false;
+                }
+                if !self.state.clipboard.is_empty() {
+                    let clip = self.state.clipboard.clone();
+                    self.typing().push_str(&clip);
+                    self.edits += 1;
+                }
+                self.state.field_menu = false;
+                self.refresh();
+            }
+            Action::FieldSelectAll => {
+                self.state.field_selected = true;
+                self.state.field_menu = false;
+                self.refresh();
+            }
             Action::OpenEntry(i) => {
                 let entry = self.state.files.entry(i).clone();
                 match entry.kind {
@@ -442,14 +495,21 @@ impl App {
                 match network.security {
                     Security::Wep => self.say(l.pick(texts::toast::WEP_UNSUPPORTED), now),
                     Security::Enterprise => self.say(l.pick(texts::toast::ENTERPRISE_UNSUPPORTED), now),
-                    s if s.password() => self.ask_password(network),
+                    s if s.password() => {
+                        // One joined before is joined again at once, with the
+                        // password kept; one that is not asks for it.
+                        let saved = self
+                            .saved_network(&network.ssid)
+                            .filter(|n| !n.password.is_empty())
+                            .map(|n| n.password.clone());
+                        if let Some(password) = saved {
+                            return vec![self.join_wlan(network.ssid, network.name, network.security, Secret(password))];
+                        }
+                        self.ask_password(network)
+                    }
                     _ => {
-                        return vec![Effect::JoinWlan {
-                            ssid: network.ssid,
-                            name: network.name,
-                            security: network.security,
-                            password: Secret::default(),
-                        }]
+                        let joined = self.join_wlan(network.ssid, network.name, network.security, Secret::default());
+                        return vec![joined];
                     }
                 }
             }
@@ -480,6 +540,18 @@ impl App {
                 }
             }
             Action::LeaveNetwork => {
+                // Forgetting a network leaves it and takes it out of the
+                // ones kept, so the next start does not join it again.
+                let ssid = self
+                    .state
+                    .wlan
+                    .as_ref()
+                    .and_then(|w| w.joined.as_ref())
+                    .map(|j| j.ssid.clone())
+                    .or_else(|| self.state.details.as_ref().map(|d| d.ssid.clone()));
+                if let Some(ssid) = ssid {
+                    self.forget_network(&ssid);
+                }
                 let mut fx = self.back(now);
                 fx.push(Effect::LeaveWlan);
                 return fx;
@@ -498,6 +570,10 @@ impl App {
                     a.field = field;
                     self.refresh();
                 }
+                // Tapping a field brings the keyboard back if it was hidden.
+                self.state.kb_hidden = false;
+                self.state.field_selected = false;
+                self.state.field_menu = false;
             }
             Action::ChooseSecurity => {
                 self.state.adding.as_mut().expect("the protection is on the page that adds a network").choosing = true;
@@ -629,29 +705,86 @@ impl App {
     /// A key of the on-screen keyboard. A capital lasts one letter; return
     /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
+        // A key closes the field's menu: the words being typed again mean
+        // the menu is done with.
+        self.state.field_menu = false;
+        // Typing over selected words replaces them whole.
+        if self.state.field_selected && matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace) {
+            self.typing().clear();
+            self.state.field_selected = false;
+        }
         let (l, layer) = (self.state.lang, self.state.layer);
         match cap {
             Cap::Char(ch) => {
                 let shifted = self.state.layer == Layer::Shifted;
-                self.typing().push(if shifted { ch.to_ascii_uppercase() } else { ch });
+                // Pinyin takes the letters of the letters layer only; a
+                // digit or a sign belongs to the field, and a capital too,
+                // for pinyin has no case.
+                if self.state.ime.on() && !shifted && self.state.layer == Layer::Letters {
+                    self.state.ime.letter(ch);
+                } else {
+                    self.typing().push(if shifted { ch.to_ascii_uppercase() } else { ch });
+                    // A capital lasts one letter; any other key leaves the
+                    // layer it was typed on alone.
+                    if shifted {
+                        self.state.layer = Layer::Letters;
+                    }
+                }
                 self.edits += 1;
-                if shifted {
-                    self.state.layer = Layer::Letters;
+            }
+            Cap::Chinese => {
+                let on = !self.state.ime.on();
+                self.state.ime.turn(on);
+            }
+            Cap::Candidate(at) => {
+                if let Some(hanzi) = self.state.ime.choose(at) {
+                    self.typing().push_str(&hanzi);
+                    self.edits += 1;
                 }
             }
+            Cap::Less => self.state.ime.less(),
+            Cap::More => self.state.ime.more(),
             Cap::Space => {
-                self.typing().push(' ');
+                // Space takes the hanzi the pinyin is waiting on, as a
+                // keyboard of a phone does; where there is none to take,
+                // the letters wait for one no more and go in as they are,
+                // and a space where nothing was typed at all.
+                match self.state.ime.first() {
+                    Some(hanzi) if self.state.ime.on() => self.typing().push_str(&hanzi),
+                    _ if self.state.ime.on() && self.state.ime.waiting() => {
+                        let letters = self.state.ime.letters();
+                        self.typing().push_str(&letters);
+                    }
+                    _ => self.typing().push(' '),
+                }
                 self.edits += 1;
             }
             Cap::Backspace => {
-                self.typing().pop();
+                // A letter of the pinyin goes back first: the field's own
+                // letters only once none is left.
+                if !(self.state.ime.on() && self.state.ime.erase()) {
+                    self.typing().pop();
+                }
                 self.edits += 1;
             }
             Cap::Shift => {
                 self.state.layer = if self.state.layer == Layer::Shifted { Layer::Letters } else { Layer::Shifted };
             }
             Cap::Show(layer) => self.state.layer = layer,
-            Cap::Enter => match self.screen() {
+            Cap::Hide => {
+                self.state.kb_hidden = !self.state.kb_hidden;
+                self.refresh();
+            }
+            Cap::Enter => {
+                // The letters of a half-typed pinyin are kept as they
+                // are: the search and the like take `qww` into the field
+                // before the key does its own work.
+                if self.state.ime.on() && self.state.ime.waiting() {
+                    let letters = self.state.ime.letters();
+                    self.typing().push_str(&letters);
+                    self.edits += 1;
+                }
+                match self.screen() {
                 Screen::Search => {
                     if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
                         return self.act(Action::Open(first.screen), now);
@@ -687,7 +820,7 @@ impl App {
                         None => {
                             let password = Secret(std::mem::take(&mut self.state.password));
                             let mut fx = self.back(now);
-                            fx.push(Effect::JoinWlan { ssid: network.ssid, name: network.name, security: network.security, password });
+                            fx.push(self.join_wlan(network.ssid, network.name, network.security, password));
                             return fx;
                         }
                     }
@@ -717,19 +850,20 @@ impl App {
                                 false => Secret::default(),
                             };
                             let mut fx = self.back(now);
-                            fx.push(Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security, password });
+                            fx.push(self.join_wlan(name.clone().into_bytes(), name, security, password));
                             return fx;
                         }
                     }
                 }
                 other => unreachable!("{other:?} shows no keyboard"),
-            },
+                }
+            }
         }
         // What is typed shows above the keyboard, which stays as it was
         // while its keys do.
         if matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace) && self.state.layer == layer {
             let t = self.theme();
-            self.refresh_rows(0, (t.m.h as f32 - widgets::keyboard_height(&t)).floor() as u32);
+            self.refresh_rows(0, widgets::keyboard_top(&t, self.state.kb_hidden).floor() as u32);
         } else {
             self.refresh();
         }

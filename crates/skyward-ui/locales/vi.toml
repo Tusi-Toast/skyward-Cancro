@@ -25,6 +25,10 @@ november = "tháng 11"
 december = "tháng 12"
 
 [common]
+cut = "Cắt"
+copy = "Sao chép"
+select_all = "Chọn tất cả"
+paste = "Dán"
 unreadable = "Không đọc được"
 unexpected = "Đã xảy ra lỗi."
 try_again = "Thử lại"

@@ -185,54 +185,118 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
 }
 
 /// The ROMs that keep their version under a prop of their own, with the name
-/// each goes by.
-const NAMED_ROMS: [(&str, &str); 9] = [
+/// each goes by. A ROM that names itself here wins over the display id, and
+/// the value is read for its version alone: `crDroid-9.0-cancro` is shown
+/// as `crDroid 9.0`, `EmotionUI_8.0.0` as `EMUI 8.0.0`. ROMs not listed
+/// fall back to the display id, which most of them put their name in.
+const NAMED_ROMS: &[(&str, &str)] = &[
+    // LineageOS and the ROMs that grew out of it.
     ("ro.pixelexperience.version", "Pixel Experience"),
+    ("ro.pixelos.version", "PixelOS"),
     ("ro.crdroid.version", "crDroid"),
     ("ro.arrow.version", "ArrowOS"),
     ("ro.evolution.version", "Evolution X"),
+    ("ro.evolutionx.version", "Evolution X"),
     ("ro.havoc.version", "Havoc-OS"),
     ("ro.rr.version", "Resurrection Remix"),
     ("ro.omni.version", "OmniROM"),
     ("ro.aicp.version", "AICP"),
     ("ro.pa.version", "Paranoid Android"),
+    ("ro.aospa.version", "AOSPA"),
+    ("ro.aosip.version", "AOSiP"),
+    ("ro.syberia.version", "Syberia"),
+    ("ro.nusantara.version", "Nusantara"),
+    ("ro.ancient.version", "Ancient"),
+    ("ro.bliss.version", "Bliss"),
+    ("ro.colt.version", "Colt OS"),
+    ("ro.corvus.version", "Corvus"),
+    ("ro.fluid.version", "Fluid"),
+    ("ro.legion.version", "Legion OS"),
+    ("ro.stagos.version", "StagOS"),
+    ("ro.xtended.version", "Xtended"),
+    ("ro.superior.version", "Superior"),
+    ("ro.du.version", "Dirty Unicorns"),
+    ("ro.pixys.version", "PixysOS"),
+    ("ro.aex.version", "AOSPExtended"),
+    ("ro.candy.version", "CandyRoms"),
+    // The builds the phone's own makers ship, which name their version
+    // nowhere but in a prop of the maker's: `EmotionUI_8.0.0`, `V3.0.0`.
+    ("ro.build.version.emui", "EMUI"),
+    ("ro.build.version.opporom", "ColorOS"),
+    ("ro.build.version.oxygenos", "OxygenOS"),
+    ("ro.oxygen.version", "OxygenOS"),
+    ("ro.build.version.h2os", "HydrogenOS"),
+    ("ro.flyme.version", "Flyme"),
+    ("ro.smartisan.version", "Smartisan OS"),
+    ("ro.build.version.oneui", "One UI"),
 ];
 
 /// The version line the pages show for the installed ROM. ROMs whose own
 /// version string does not name their maker get the name read from a prop
 /// of theirs: MIUI's `V9.2.2.0.MXDCNEK` carries no `MIUI` — the ui version
-/// prop is what says it; MoKee likewise. ROMs that say it themselves
-/// (LineageOS, and the rest) pass the string through as it stands.
+/// prop is what says it; MoKee likewise. ROMs that say it themselves pass
+/// the string through, cut to the part that reads as a version.
 fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
-    // A ROM that names itself in a prop of its own wins over the generic
-    // version line: LineageOS's incremental (`261010`) carries no `LineageOS`
-    // — the lineage version prop says `21.0-20261024-UNOFFICIAL-cancro`, of
-    // which the display keeps the first two segments (`21.0-20261024`); the
-    // whole string is too long for the version card to draw.
-    if let Some(lineage) = system.get("ro.lineage.version") {
+    // LineageOS's incremental (`261010`) carries no `LineageOS` — the
+    // lineage version prop says `21.0-20261024-UNOFFICIAL-cancro`, of which
+    // the display keeps the first two segments (`21.0-20261024`): the whole
+    // string is too long for the version card to draw.
+    if let Some(lineage) = system.get("ro.lineage.version").filter(|v| !v.trim().is_empty()) {
         let short = lineage.split('-').take(2).collect::<Vec<_>>().join("-");
         return Some(format!("LineageOS {short}"));
+    }
+    // dotOS names itself twice: `ro.dot.version` is the build's own long
+    // string (`dotOS-R-v5.1.2-cancro-...`), `ro.dot.display.version` the
+    // shorter one (`DotOS-v5.1.2-UNOFFICIAL`). Neither reads as a version
+    // line on its own, and the configured `ro.build.version.incremental`
+    // only says `eng.<builder>...`, which would fall back to "Android 11".
+    // The `R` is dotOS 11's series name, kept as the ROM writes it.
+    if let Some(dot) = system.get("ro.dot.version").or_else(|| system.get("ro.dot.display.version")).filter(|v| !v.trim().is_empty()) {
+        let series = dot.split(|c: char| c == '-' || c == '_' || c == ' ').any(|part| part.eq_ignore_ascii_case("R"));
+        return Some(match (version_of(&dot), series) {
+            (Some(version), true) => format!("dotOS R {version}"),
+            (Some(version), false) => format!("dotOS {version}"),
+            (None, true) => "dotOS R".to_string(),
+            (None, false) => "dotOS".to_string(),
+        });
     }
     // The other ROMs that keep their version under a prop of their own,
     // named as each names itself. Without this a build only ever read as
     // whatever its display id happened to be.
     for (prop, name) in NAMED_ROMS {
-        if let Some(version) = system.get(prop) {
-            let short = version.split('-').take(2).collect::<Vec<_>>().join("-");
-            return Some(format!("{name} {short}"));
-        }
+        let Some(value) = system.get(prop).filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        return Some(match version_of(&value) {
+            Some(version) => format!("{name} {version}"),
+            None => name.to_string(),
+        });
     }
     let raw = system.get(&cfg.device.os_version_prop)?;
     if system.get("ro.miui.ui.version.name").is_some() {
         Some(format!("MIUI {raw}"))
-    } else if system.get("ro.mokee.version").is_some() || system.get("ro.mk.version").is_some() {
-        Some(format!("MoKee {raw}"))
-    } else if looks_like_a_name(&raw) {
-        // A ROM that puts its own name here (Pixel Experience, crDroid, a
-        // vendor build) keeps it.
-        Some(raw)
+    } else if let Some(mokee) = system.get("ro.mokee.version").or_else(|| system.get("ro.mk.version")) {
+        // MoKee's own prop says `MK90.0-cancro-201910012222-RELEASE`: the
+        // version in it (`90.0`) is what the card can draw, not the build.
+        Some(match version_of(&mokee) {
+            Some(version) => format!("MoKee {version}"),
+            None => format!("MoKee {raw}"),
+        })
+    } else if !looks_like_a_build_id(&raw) {
+        // A line that names its ROM itself (`AOSPExtended-6.7-cancro`,
+        // `Nitrogen-OS-cancro`) keeps its first segments: the device and the
+        // date after them are no part of a version.
+        Some(short_line(&raw))
+    } else if let Some(display) =
+        system.get("ro.build.display.id").filter(|d| d.contains('-') && !looks_like_a_build_id(d))
+    {
+        // The configured prop reads a build id — cancro is set to
+        // `ro.build.version.incremental`, which is `eng.<builder>…` or a
+        // `RQ3A.210705.001` — while the ROM wrote its own name into the
+        // display id. Naming that says more than naming Android.
+        Some(short_line(&display))
     } else if let Some(release) = system.get("ro.build.version.release") {
-        // The rest leave a build id here: `userdebug`, `eng.xxx.20230101`,
+        // The rest leave a build id in both: `userdebug`, `eng.xxx.20230101`,
         // a wall of test-keys. Naming the Android version says more than
         // that, and never leaves the card with a line it cannot draw.
         Some(format!("Android {release}"))
@@ -241,15 +305,70 @@ fn rom_version(system: &SystemProps, cfg: &DeviceConfig) -> Option<String> {
     }
 }
 
-/// Whether a version line reads as a name rather than as an AOSP build id.
-/// The ids carry `userdebug`, `eng.`, a `test-keys` tail or a long run of
-/// dates and hashes; a name is short and has no spaces in the id's places.
-fn looks_like_a_name(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("userdebug") || lower.contains("eng.") || lower.contains("test-keys") || lower.contains("-user ") {
-        return false;
+/// The leading segments of a line that names its ROM:
+/// `AOSPExtended-6.7-cancro-20190815` → `AOSPExtended-6.7`.
+fn short_line(line: &str) -> String {
+    line.split('-').take(2).collect::<Vec<_>>().join("-")
+}
+
+/// The version inside a ROM's own version string: `5.1.2` in
+/// `dotOS-R-v5.1.2-cancro-20211024`, `9.0` in `crDroid-9.0-cancro`, `8.0.0`
+/// in `EmotionUI_8.0.0`. The maker's name, the device and the build's date
+/// are left behind, and a date is looked past rather than taken for a
+/// version.
+fn version_of(line: &str) -> Option<String> {
+    for part in line.split(|c: char| c == '-' || c == '_' || c == ' ' || c == '/') {
+        let part = part.trim();
+        let part = part.strip_prefix('v').or_else(|| part.strip_prefix('V')).unwrap_or(part);
+        let Some(start) = part.find(|c: char| c.is_ascii_digit()) else {
+            continue;
+        };
+        let run = &part[start..];
+        let end = run.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(run.len());
+        let version = run[..end].trim_end_matches('.');
+        if version.is_empty() || is_a_date(version) {
+            continue;
+        }
+        return Some(version.to_string());
     }
-    raw.chars().count() <= 28 && !raw.trim().is_empty()
+    None
+}
+
+/// Whether a run of digits is a build's date rather than its version:
+/// `20211024`, the stamp nearly every build carries.
+fn is_a_date(digits: &str) -> bool {
+    digits.len() == 8 && (digits.starts_with("19") || digits.starts_with("20"))
+}
+
+/// Whether a version line reads as an AOSP build id rather than as a name.
+/// The ids carry `userdebug`, `eng.`, `release-keys` or a long run of dates
+/// and hashes, or read as AOSP's own `RQ3A.210705.001` — `P`/`Q`/`R` for the
+/// Android release, three parts of letters, date and build number, which
+/// says nothing about the ROM a phone runs.
+fn looks_like_a_build_id(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("userdebug")
+        || lower.contains("eng.")
+        || lower.contains("test-keys")
+        || lower.contains("release-keys")
+        || lower.contains("dev-keys")
+        || lower.starts_with("aosp_")
+        || lower.contains("-user ")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if let [head, date, build] = parts[..] {
+        let letters = head.chars().filter(char::is_ascii_alphabetic).count();
+        return head.len() <= 6
+            && !head.contains(' ')
+            && letters >= 2
+            && date.len() == 6
+            && date.chars().all(|c| c.is_ascii_digit())
+            && build.len() == 3
+            && build.chars().all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 /// The property Android keeps its time zone under, by the zone's name in

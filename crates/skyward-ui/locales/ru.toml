@@ -25,6 +25,10 @@ november = "ноября"
 december = "декабря"
 
 [common]
+cut = "Вырезать"
+copy = "Копировать"
+select_all = "Выделить всё"
+paste = "Вставить"
 unreadable = "Не читается"
 unexpected = "Произошла ошибка."
 try_again = "Повторить"

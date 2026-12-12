@@ -118,6 +118,8 @@ impl App {
             Cap::Enter => ed.newline(),
             Cap::Shift => self.state.layer = if layer == Layer::Shifted { Layer::Letters } else { Layer::Shifted },
             Cap::Show(shown) => self.state.layer = shown,
+            // The bar's keys belong to the pages that take pinyin.
+            Cap::Chinese | Cap::Candidate(_) | Cap::Less | Cap::More | Cap::Hide => {}
         }
         self.edits += 1;
         // The keyboard stays as it was while its keys do.
@@ -132,7 +134,7 @@ impl App {
     /// keyboard, which stays as it was.
     pub(super) fn refresh_text(&mut self) {
         let t = self.theme();
-        self.refresh_rows(0, (t.m.h as f32 - widgets::keyboard_height(&t)).floor() as u32);
+        self.refresh_rows(0, widgets::keyboard_top(&t, self.state.kb_hidden).floor() as u32);
     }
 
     /// A tap at page `x`, `y` on the editor's card puts the cursor between

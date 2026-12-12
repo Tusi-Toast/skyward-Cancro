@@ -1430,6 +1430,9 @@ struct Pages<'a> {
     transfer: Option<Transfer>,
     /// A sideload has the port, which goes back to rest once it ends.
     sideloading: bool,
+    /// Giving the port to a sideload tore file transfer down; put it back
+    /// when the sideload page is left, whether a package was sent or not.
+    restore_transfer: bool,
     misc: PathBuf,
     /// Work the request asks for that goes on keeps the request in misc,
     /// so a restart halfway comes back to it, until it is done or the user
@@ -1706,6 +1709,7 @@ impl<'a> Pages<'a> {
             port_busy: false,
             transfer,
             sideloading: false,
+            restore_transfer: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
             leave: if request.shutdown_after { Target::PowerOff } else { Target::System },
@@ -1844,6 +1848,9 @@ impl<'a> Pages<'a> {
         }
         // The WLAN starts off. Without the bundle of the vendor interface's
         // libraries the supplicant does not start, and the WLAN page says why.
+        // Once it is up, the user's own switch comes back: the WLAN is brought
+        // up again while they left it on, and the newest network kept is
+        // joined without asking for its password.
         if let Some(w) = &cfg.wlan {
             self.app.state.wlan = Some(Wlan::default());
             let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
@@ -1851,7 +1858,24 @@ impl<'a> Pages<'a> {
                 let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
                 None
             });
-            self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            let worker = wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?;
+            if self.app.state.wlan_on {
+                skyward_sys::kmsg("the WLAN comes up again as the user left it")?;
+                if let Some(w) = self.app.state.wlan.as_mut() {
+                    w.power = WlanPower::Starting;
+                }
+                worker.send(wlan::Command::On);
+                if let Some(n) = self.app.state.networks.first() {
+                    let saved = n.clone();
+                    worker.send(wlan::Command::Join {
+                        ssid: saved.ssid,
+                        name: saved.name,
+                        security: saved.security,
+                        password: saved.password,
+                    });
+                }
+            }
+            self.wlan = Some(worker);
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
@@ -1878,6 +1902,15 @@ impl<'a> Pages<'a> {
         }
         self.tick(now)?;
         self.settle_port(now)?;
+        // Leaving a sideload — whether a package was sent or the page was
+        // simply backed out of — puts file transfer back. The port was
+        // given to the installer, so mtp,adb has to be offered again.
+        if self.restore_transfer && !self.sideloading && self.installer.is_none()
+                && self.transfer.is_none() && !self.port_busy && !self.fastboot {
+            self.restore_transfer = false;
+            mark_ui("the sideload is over; file transfer comes back");
+            self.file_transfer(true, now)?;
+        }
         self.take_readings(now)?;
         // In fastboot the page follows fastbootd and the cable each second.
         if self.fastboot && self.port_at.elapsed().as_secs() >= 1 {
@@ -2244,6 +2277,7 @@ impl Pages<'_> {
                 // 异步做，完成页先上屏，不等端口。
                 if matches!(self.request.work, Work::Sideload { .. } | Work::Rescue) {
                     mark_ui("a package from the computer ended; file transfer comes back");
+                    self.restore_transfer = false;
                     self.file_transfer(true, now)?;
                 }
                 // A Magisk zip was flashed: once its boot patch succeeded,
@@ -2982,8 +3016,14 @@ impl Pages<'_> {
                 }
             }
             Effect::Flash { partition, place, pick } => {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(place, slot));
+                // A phone without slots writes its one partition directly;
+                // an A/B phone needs to know which slots the pick names.
+                let slot = skyward_vab::current_slot()?;
+                let slots = match slot {
+                    Some(slot) => pick.slots(place, slot),
+                    None => Vec::new(),
+                };
+                self.installer.as_ref().context("no installer holds an image")?.flash(partition, slots);
             }
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
@@ -3182,6 +3222,7 @@ impl Pages<'_> {
     /// let the port rest at adb before the installer starts, joining the MTP
     /// thread here because the installer claims ep0 at once.
     fn yield_port_to_sideload(&mut self) -> Result<()> {
+        self.restore_transfer = true;
         skyward_sys::usb::set_mtp(false);
         self.app.state.file_transfer = false;
         if let Some(t) = self.transfer.take() {

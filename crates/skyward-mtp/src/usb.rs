@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::thread;
+use std::time::Duration;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -441,8 +442,31 @@ impl Port {
     /// the phone wakes the function's thread with.
     pub fn open(wake: RawFd) -> Result<Port> {
         let ep0 = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(EP0).with_context(|| format!("open {EP0}"))?;
-        (&ep0).write_all(descriptors().as_bytes()).context("write the MTP descriptors")?;
-        (&ep0).write_all(strings().as_bytes()).context("write the MTP strings")?;
+        // init rebuilds the FunctionFS instance on the way to config=mtp,adb:
+        // stop adbd, functions none, aliases mtp, functions mtp,adb. Until
+        // that has happened this ep0 still belongs to adbd's old instance and
+        // the write is refused with ESRCH (or EINVAL). Wait for the port to
+        // come round, the way sideload waits for its switch, rather than
+        // losing the race against the port-take thread.
+        let desc = descriptors();
+        let strings = strings();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match (&ep0).write_all(desc.as_bytes()).and_then(|()| (&ep0).write_all(strings.as_bytes())) {
+                Ok(()) => break,
+                Err(e) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(e).context("write the MTP descriptors after waiting for the port");
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        note("the descriptors are in the FunctionFS instance");
+        // init holds enable 0 until the descriptors are in: tell it they
+        // are, so it can bind the function and bring the port up.
+        skyward_sys::set_prop("sys.usb.ffs.mtp.ready", "1")
+            .context("tell init the MTP function is described")?;
         // Without blocking, a transfer started as the function goes fails
         // at once instead of waiting for it to come back.
         let open = |path: &str, write: bool| {
@@ -471,6 +495,13 @@ impl Port {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Take back the belief that the computer has configured the function:
+    /// a session ending at once means it has not yet, and this keeps the
+    /// server from spinning on repeated failed sessions.
+    pub fn forget_enabled(&mut self) {
+        self.enabled = false;
     }
 
     /// Wait until the computer configures the function, or the phone has

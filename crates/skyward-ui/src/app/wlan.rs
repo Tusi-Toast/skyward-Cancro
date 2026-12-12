@@ -88,6 +88,34 @@ impl App {
         self.state.layer = Layer::Letters;
         self.open(Screen::WlanPassword);
     }
+
+    /// Keep `ssid` as a network joined before, with what joining it takes,
+    /// newest first: a later start joins it again without asking.
+    pub(super) fn remember_network(&mut self, ssid: &[u8], name: &str, security: Security, password: &str) {
+        self.state.networks.retain(|n| n.ssid != ssid);
+        self.state.networks.insert(0, crate::settings::SavedNetwork {
+            ssid: ssid.to_vec(),
+            name: name.to_string(),
+            security,
+            password: password.to_string(),
+        });
+    }
+
+    /// A network joined before, by its name as the access point sends it.
+    pub(super) fn saved_network(&self, ssid: &[u8]) -> Option<&crate::settings::SavedNetwork> {
+        self.state.networks.iter().find(|n| n.ssid == ssid)
+    }
+
+    /// Forget a network joined before: it is not joined again on its own.
+    pub(super) fn forget_network(&mut self, ssid: &[u8]) {
+        self.state.networks.retain(|n| n.ssid != ssid);
+    }
+
+    /// Ask the runtime to join `ssid`, keeping it as one joined before.
+    pub(super) fn join_wlan(&mut self, ssid: Vec<u8>, name: String, security: Security, password: Secret) -> Effect {
+        self.remember_network(&ssid, &name, security, &password.0);
+        Effect::JoinWlan { ssid, name, security, password }
+    }
 }
 
 #[cfg(test)]
