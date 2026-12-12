@@ -7,10 +7,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Where the recovery's own programs are, in the order they are looked in.
-/// A ramdisk that Android 10 and later build keeps them in `/system/bin`;
-/// the ones before it kept them in `/sbin`, which is where TWRP's still are,
-/// and where every recovery of cancro's generation put them.
-const BINS: [&str; 2] = ["/system/bin", "/sbin"];
+/// `/sbin` comes first: on older ramdisks (cancro's TWRP among them) that
+/// is where the recovery's own tools live, and `/system` there is the
+/// *installed ROM* once mounted — a ROM's `mke2fs` and its gnu-hash
+/// libraries cannot be loaded by this recovery's old linker. Newer
+/// ramdisks keep their tools in `/system/bin`; those have no `/sbin` copy,
+/// so looking there first simply falls through to `/system/bin`.
+const BINS: [&str; 2] = ["/sbin", "/system/bin"];
 
 /// Where the installed system keeps the programs a recovery ramdisk does
 /// not carry, as a recovery mounts that system, and the directories they

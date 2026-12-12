@@ -1107,24 +1107,26 @@ fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
     Ok(verdict)
 }
 
-/// Where the updater reads the package from: the served one, or a copy
-/// whose install script has been made safe for an old updater.
+/// Where the updater reads the package from: the served one, or a copy whose
+/// install script has had its `getprop(...)` calls answered.
 ///
-/// A script from the 2015 CM/IUNI era trips two things in the updater that
-/// shipped with it:
+/// A script from the 2015 CM/IUNI era is statically linked against a 2015
+/// bionic, whose property reader expects the single-file property area
+/// Android 7 and older used. Android 8 and later keep properties in a
+/// directory of per-context files (`/dev/__properties__/u:object_r:*`), so
+/// the old reader dereferences a null pointer and dies with SIGSEGV (exit
+/// code 139) on the first lookup. We answer every `getprop("x")` with the
+/// value this recovery reads, so the old updater never touches its own
+/// property code.
 ///
-/// 1. `getprop(...)` — that updater is statically linked against a 2015
-///    bionic, whose property reader expects the single-file property area
-///    Android 7 and older used. Android 8 and later keep properties in a
-///    directory of per-context files (`/dev/__properties__/u:object_r:*`),
-///    so the old reader dereferences a null pointer and dies with SIGSEGV
-///    (exit code 139) on the first lookup. We answer every `getprop("x")`
-///    with the value this recovery reads, so the old updater never touches
-///    its own property code.
-/// 2. `set_metadata` with capabilities and SELinux labels, which it walks
-///    over a whole /system. Those lines only set permissions and labels the
-///    system fixes itself at first boot, so leaving them out still lets the
-///    package flash and boot.
+/// `set_metadata` / `set_metadata_recursive` stay too: old packages store
+/// their files with mode 0664 in the zip and rely on those lines to make
+/// /system/bin executable. Dropping them flashes a system whose
+/// `app_process` and friends cannot run, and it hangs on the boot animation.
+/// But their `capabilities` and `selabel` arguments are dropped: this
+/// kernel's ext4 cannot answer the old updater's `removexattr` on the
+/// SELinux label, which aborts the recursive call before it fixes modes.
+/// chmod and chown stay, so the system boots.
 ///
 /// Every other entry is copied in its original compressed form, which takes
 /// a moment even for a 700 MB zip.
@@ -1139,22 +1141,15 @@ fn package_for_script() -> Result<&'static str> {
     let mut original = String::new();
     script.read_to_string(&mut original).context("read the updater script")?;
     drop(script);
-    let without_metadata: String = original
-        .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            !line.starts_with("set_metadata(") && !line.starts_with("set_metadata_recursive(")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let cleaned = replace_getprops(&without_metadata);
+    let no_xattrs = strip_xattrs(&original);
+    let cleaned = replace_getprops(&no_xattrs);
     if cleaned == original {
         return Ok(fuse::PACKAGE);
     }
-    let removed = original.lines().count() - without_metadata.lines().count();
     let replaced = original.matches("getprop(").count();
+    let stripped = no_xattrs.matches("set_metadata").count();
     let _ = kmsg(&format!(
-        "install: {removed} set_metadata lines left out, {replaced} getprop calls answered for the old updater"
+        "install: {replaced} getprop calls answered, xattr args dropped from {stripped} set_metadata calls for the old updater"
     ));
 
     let _ = fs::remove_file(CLEANED);
@@ -1175,6 +1170,73 @@ fn package_for_script() -> Result<&'static str> {
     }
     to.finish().context("finish the rewritten package")?;
     Ok(CLEANED)
+}
+
+/// Drop the `capabilities` and `selabel` arguments from every
+/// `set_metadata` / `set_metadata_recursive` call, keeping uid, gid and
+/// mode. Old updaters try to clear an existing SELinux xattr before setting
+/// the label; on this kernel's ext4 that `removexattr` answers "Operation
+/// not supported on transport endpoint" and the whole recursive call
+/// aborts, leaving /system/bin at the zip's mode 0664 (nothing executable).
+/// chmod and chown work, so keeping those and dropping the xattr arguments
+/// gives a bootable system without the failed removexattr.
+fn strip_xattrs(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("set_metadata(") || trimmed.starts_with("set_metadata_recursive(") {
+            out.push_str(&drop_arguments(line, &["capabilities", "selabel"]));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Remove `"key", value` pairs from one edify call, leaving its other args
+/// and its closing `);` intact. Values may be quoted strings or bare tokens.
+fn drop_arguments(line: &str, keys: &[&str]) -> String {
+    // Find the call's parentheses, then walk the argument list one token at
+    // a time so a quoted label containing a comma is not split.
+    let Some(open) = line.find('(') else { return line.to_string() };
+    let Some(close) = line.rfind(')') else { return line.to_string() };
+    let (head, args, tail) = (&line[..=open], &line[open + 1..close], &line[close..]);
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    let bytes = args.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+        if i >= bytes.len() { break; }
+        let start = i;
+        let mut quoted = false;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if c == '"' { quoted = !quoted; }
+            if !quoted && c == ',' { break; }
+            i += 1;
+        }
+        let token = args[start..i].trim().to_string();
+        if i < bytes.len() { i += 1; } // skip the comma
+        tokens.push(token);
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < tokens.len() {
+        let is_key = keys.iter().any(|k| tokens[n] == format!("\"{k}\""));
+        if is_key && n + 1 < tokens.len() {
+            n += 2; // drop the key and its value
+        } else {
+            kept.push(tokens[n].clone());
+            n += 1;
+        }
+    }
+    // Rejoin: a trailing comma in the original makes a trailing empty token;
+    // rebuild cleanly from what we kept.
+    let mut joined = kept.join(", ");
+    if joined.ends_with(',') { joined.pop(); }
+    format!("{head}{joined}{tail}")
 }
 
 /// Answer every `getprop("name")` in an install script with the value this
@@ -1503,5 +1565,33 @@ mod tests {
     fn quoted_literal_resolves_escapes() {
         assert_eq!(quoted_literal("\"a\\\"b\""), Some("a\"b".to_string()));
         assert_eq!(quoted_literal("bare"), None);
+    }
+
+    #[test]
+    fn xattr_arguments_are_dropped_but_modes_kept() {
+        let line = "set_metadata(\"/system/bin/app_process\", \"uid\", 0, \"gid\", 2000, \"mode\", 0755, \"capabilities\", 0x0, \"selabel\", \"u:object_r:zygote_exec:s0\");";
+        let out = strip_xattrs(line);
+        assert_eq!(
+            out,
+            "set_metadata(\"/system/bin/app_process\", \"uid\", 0, \"gid\", 2000, \"mode\", 0755);"
+        );
+    }
+
+    #[test]
+    fn recursive_modes_are_kept() {
+        let line = "set_metadata_recursive(\"/system/bin\", \"uid\", 0, \"gid\", 2000, \"dmode\", 0755, \"fmode\", 0755, \"capabilities\", 0x0, \"selabel\", \"u:object_r:system_file:s0\");";
+        let out = strip_xattrs(line);
+        assert!(out.contains("\"dmode\", 0755"), "{out}");
+        assert!(out.contains("\"fmode\", 0755"), "{out}");
+        assert!(!out.contains("selabel"), "{out}");
+        assert!(!out.contains("capabilities"), "{out}");
+    }
+
+    #[test]
+    fn lines_without_xattrs_are_untouched() {
+        let line = "set_metadata(\"/tmp/x\", \"uid\", 0, \"gid\", 0, \"mode\", 0644);\n";
+        assert_eq!(strip_xattrs(line), line);
+        let other = "ui_print(\"hello, world\");\n";
+        assert_eq!(strip_xattrs(other), other);
     }
 }
