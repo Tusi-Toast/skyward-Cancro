@@ -23,7 +23,7 @@ use crate::widgets::Cap;
 /// injection into option_env! / build scripts proved unreliable here, while
 /// a literal in the source is always compiled into the image. Update this
 /// by hand whenever a new image is built.
-const BUILD_TIME: &str = "2026-12-12 15:18";
+const BUILD_TIME: &str = "2026-12-12 19:05";
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{Charge, DeviceInfo, VERSION};

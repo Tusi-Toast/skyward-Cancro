@@ -1108,13 +1108,26 @@ fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
 }
 
 /// Where the updater reads the package from: the served one, or a copy
-/// whose install script has been made safe for an old updater. A script
-/// from the 2015 CM/IUNI era uses set_metadata with capabilities and
-/// SELinux labels; that updater dies with SIGSEGV on this kernel once it
-/// walks a whole /system with them. Those lines only set permissions and
-/// labels that the system fixes itself at first boot, so leaving them out
-/// lets the package flash and boot. Every other entry is copied in its
-/// original compressed form, which takes a moment even for a 700 MB zip.
+/// whose install script has been made safe for an old updater.
+///
+/// A script from the 2015 CM/IUNI era trips two things in the updater that
+/// shipped with it:
+///
+/// 1. `getprop(...)` — that updater is statically linked against a 2015
+///    bionic, whose property reader expects the single-file property area
+///    Android 7 and older used. Android 8 and later keep properties in a
+///    directory of per-context files (`/dev/__properties__/u:object_r:*`),
+///    so the old reader dereferences a null pointer and dies with SIGSEGV
+///    (exit code 139) on the first lookup. We answer every `getprop("x")`
+///    with the value this recovery reads, so the old updater never touches
+///    its own property code.
+/// 2. `set_metadata` with capabilities and SELinux labels, which it walks
+///    over a whole /system. Those lines only set permissions and labels the
+///    system fixes itself at first boot, so leaving them out still lets the
+///    package flash and boot.
+///
+/// Every other entry is copied in its original compressed form, which takes
+/// a moment even for a 700 MB zip.
 fn package_for_script() -> Result<&'static str> {
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?))
         .context("read the package")?;
@@ -1126,7 +1139,7 @@ fn package_for_script() -> Result<&'static str> {
     let mut original = String::new();
     script.read_to_string(&mut original).context("read the updater script")?;
     drop(script);
-    let cleaned: String = original
+    let without_metadata: String = original
         .lines()
         .filter(|line| {
             let line = line.trim_start();
@@ -1134,11 +1147,15 @@ fn package_for_script() -> Result<&'static str> {
         })
         .map(|line| format!("{line}\n"))
         .collect();
+    let cleaned = replace_getprops(&without_metadata);
     if cleaned == original {
         return Ok(fuse::PACKAGE);
     }
-    let removed = original.lines().count() - cleaned.lines().count();
-    let _ = kmsg(&format!("install: {removed} set_metadata lines left out for the old updater"));
+    let removed = original.lines().count() - without_metadata.lines().count();
+    let replaced = original.matches("getprop(").count();
+    let _ = kmsg(&format!(
+        "install: {removed} set_metadata lines left out, {replaced} getprop calls answered for the old updater"
+    ));
 
     let _ = fs::remove_file(CLEANED);
     let source = File::open(fuse::PACKAGE).context("open the package to copy")?;
@@ -1158,6 +1175,79 @@ fn package_for_script() -> Result<&'static str> {
     }
     to.finish().context("finish the rewritten package")?;
     Ok(CLEANED)
+}
+
+/// Answer every `getprop("name")` in an install script with the value this
+/// recovery holds, as a string literal, so an old updater never calls its
+/// own property reader (which dies on the property layout Android 8 and
+/// later use; see `package_for_script`).
+///
+/// Only a call whose argument is a single string literal is rewritten;
+/// `getprop` inside a quoted path such as `"/system/bin/getprop"` is left
+/// alone, because no `(` follows it.
+fn replace_getprops(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    while let Some(at) = rest.find("getprop") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "getprop".len()..];
+        let trimmed = after.trim_start();
+        if let Some(open) = trimmed.strip_prefix('(') {
+            if let Some(close) = open.find(')') {
+                if let Some(name) = quoted_literal(open[..close].trim()) {
+                    let value = prop(&name).unwrap_or_default();
+                    out.push_str(&edify_string(&value));
+                    rest = &open[close + 1..];
+                    continue;
+                }
+            }
+        }
+        // Not a plain `getprop("…")` call: keep the word and move past it.
+        out.push_str("getprop");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text of a double-quoted literal, with its escapes resolved; nothing
+/// for anything that is not one.
+fn quoted_literal(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// `value` as a double-quoted literal an edify script reads back unchanged.
+fn edify_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Put the zip's install script where it runs from, for anyone to run.
@@ -1370,4 +1460,48 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error()).context("make a pipe");
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_property_path_is_not_a_call() {
+        // "/system/bin/getprop" is a quoted path, no `(` follows: untouched.
+        let script = "symlink(\"getprop\", \"/system/bin/getprop\");\n";
+        assert_eq!(replace_getprops(script), script);
+    }
+
+    #[test]
+    fn a_getprop_call_is_answered_with_a_literal() {
+        // On the host prop() reads nothing, so the call becomes "".
+        assert_eq!(replace_getprops("ui_print(getprop(\"ro.x\"));"), "ui_print(\"\");");
+    }
+
+    #[test]
+    fn an_assert_of_getprops_loses_its_calls() {
+        let script = "assert(getprop(\"ro.product.device\") == \"cancro\");";
+        let out = replace_getprops(script);
+        assert!(!out.contains("getprop("), "no call may remain: {out}");
+        assert!(out.contains("== \"cancro\""), "the comparison stays: {out}");
+    }
+
+    #[test]
+    fn spaced_and_nested_parentheses_are_handled() {
+        assert_eq!(replace_getprops("x(getprop( \"a\" ));"), "x(\"\");");
+    }
+
+    #[test]
+    fn a_literal_is_quoted_and_escaped() {
+        assert_eq!(edify_string("plain"), "\"plain\"");
+        assert_eq!(edify_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(edify_string("a\nb"), "\"a\\nb\"");
+    }
+
+    #[test]
+    fn quoted_literal_resolves_escapes() {
+        assert_eq!(quoted_literal("\"a\\\"b\""), Some("a\"b".to_string()));
+        assert_eq!(quoted_literal("bare"), None);
+    }
 }
