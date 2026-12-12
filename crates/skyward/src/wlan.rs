@@ -30,6 +30,10 @@ const FIRMWARE: &str = "/etc/firmware";
 /// Where a partition a firmware file is read from is mounted meanwhile.
 const PARTITIONS: &str = "/skyward/wlan";
 
+/// The recovery's own copy of the driver, built for its own kernel. Loaded
+/// before any the system partition holds.
+const OWN_MODULES: &str = "/skyward/driver";
+
 /// The supplicant's settings, and the folder of its control socket, in the
 /// recovery service's own folder.
 const HOME: &str = "/skyward/run/supplicant";
@@ -684,6 +688,15 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
             Some(c) => Some(start_chip(c)?),
         };
         let mut dirs: Vec<PathBuf> = Vec::new();
+        // The recovery carries its own copy of the driver when it was built
+        // with one, compiled for the recovery's own kernel. Prefer it: a ROM's
+        // copy is often built for a different kernel and the kernel refuses it
+        // (Exec format error), so WiFi would not come up when the system
+        // partition holds such a ROM.
+        let own = Path::new(OWN_MODULES);
+        if own.join("wlan.ko").symlink_metadata().is_ok() {
+            dirs.push(own.to_path_buf());
+        }
         for d in &cfg.module_dirs {
             let at = Path::new(PARTITIONS).join(&d.partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
@@ -691,7 +704,14 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
             if !skyward_block::mount::is_mount_point(&at)? {
                 skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(&d.partition), &at)?;
             }
-            dirs.push(at.join(&d.path));
+            // A ROM keeps the modules in one of several places depending on
+            // whether it is system-as-root; take the ones that are there.
+            for path in d.candidates() {
+                let folder = at.join(path);
+                if folder.is_dir() {
+                    dirs.push(folder);
+                }
+            }
         }
         dirs.extend_from_slice(modules);
         for path in skyward_modules::load(&dirs, &cfg.modules)? {

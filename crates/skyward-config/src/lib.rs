@@ -175,11 +175,35 @@ pub struct Ready {
 
 /// A folder of the driver's modules, inside a partition the recovery mounts
 /// read-only while it loads them.
+///
+/// ROMs lay the same folder out differently: a system-as-root ROM (LineageOS
+/// 21) has it at `system/vendor/lib/modules` from the top of the partition,
+/// while an older ROM (YunOS 4.4) has it at `vendor/lib/modules` or
+/// `lib/modules`. `path` is the first candidate and `paths` any others; the
+/// first that exists wins, so one config serves both layouts.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ModuleDir {
     pub partition: String,
+    /// A folder from the top of the partition (kept for older configs).
+    #[serde(default)]
     pub path: String,
+    /// More folders from the top of the partition, tried after `path`.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
+
+impl ModuleDir {
+    /// Every folder this names, `path` first then `paths`, skipping blanks.
+    pub fn candidates(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.paths.len());
+        if !self.path.is_empty() {
+            out.push(self.path.as_str());
+        }
+        out.extend(self.paths.iter().map(String::as_str).filter(|p| !p.is_empty()));
+        out
+    }
+}
+
 
 /// A bundle carrying a dynamic linker, and the supplicant that runs on it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
