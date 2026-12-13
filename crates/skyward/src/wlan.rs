@@ -68,6 +68,10 @@ const TRAFFIC: Duration = Duration::from_secs(1);
 /// How long after the network gave no address it is asked again.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// The state a subsystem reads while it is still shutting down. Opening its
+/// device then answers EFAULT until it settles.
+const OFFLINING: &str = "OFFLINING";
+
 /// What the screen asks of the WLAN.
 pub enum Command {
     On,
@@ -735,12 +739,34 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
 /// Open the device that starts the radio's processor, and wait for the
 /// processor to say it is up. The file is returned so the caller keeps the
 /// chip powered while the driver loads.
+///
+/// A ROM shut down just before this recovery leaves the subsystem OFLINING;
+/// opening the device then answers EFAULT ("Bad address") until the
+/// shutdown settles, which a phone restarting straight from an installed
+/// system hits every time. Retry the open until the chip settles (up to
+/// CHIP_WAIT), so WiFi still comes up on a start right after another system.
 fn start_chip(chip: &Chip) -> Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&chip.device)
-        .with_context(|| format!("open {}", chip.device))?;
+    let until = Instant::now() + CHIP_WAIT;
+    let file = loop {
+        match fs::OpenOptions::new().read(true).write(true).open(&chip.device) {
+            Ok(file) => break file,
+            Err(e) => {
+                // Only a subsystem still shutting down clears on its own;
+                // anything else is a real fault and is reported at once.
+                let oflining = chip
+                    .ready
+                    .as_ref()
+                    .and_then(|r| fs::read_to_string(&r.path).ok())
+                    .map(|s| s.trim() == OFFLINING)
+                    .unwrap_or(false);
+                if oflining && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                return Err(e).with_context(|| format!("open {}", chip.device));
+            }
+        }
+    };
     if let Some(ready) = &chip.ready {
         let until = Instant::now() + CHIP_WAIT;
         loop {

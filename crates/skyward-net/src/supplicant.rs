@@ -278,7 +278,18 @@ mod control {
             self.socket.send(command.as_bytes()).with_context(|| format!("send {}", first_word(command)))?;
             let mut buf = vec![0u8; MESSAGE_MAX];
             loop {
-                let n = self.socket.recv(&mut buf).with_context(|| format!("wait for the answer to {}", first_word(command)))?;
+                // A signal arriving mid-recv interrupts it; that is not the
+                // supplicant failing to answer, and treating it as one drops
+                // the network. Ask again, as the event reader below does.
+                let n = loop {
+                    match self.socket.recv(&mut buf) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| format!("wait for the answer to {}", first_word(command)));
+                        }
+                    }
+                };
                 let answer = String::from_utf8_lossy(&buf[..n]).into_owned();
                 if !answer.starts_with('<') {
                     return Ok(answer);
